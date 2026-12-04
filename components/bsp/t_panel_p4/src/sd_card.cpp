@@ -9,6 +9,7 @@
 #include <driver/gpio.h>
 #include <driver/sdmmc_host.h>
 #include <esp_check.h>
+#include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_vfs_fat.h>
 #include <freertos/FreeRTOS.h>
@@ -17,6 +18,7 @@
 #include <sdkconfig.h>
 
 #if CONFIG_TINYUSB_MSC_ENABLED
+#include "usb_msc_io.hpp"
 #include <tinyusb.h>
 #include <tinyusb_default_config.h>
 #include <tinyusb_msc.h>
@@ -361,8 +363,12 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
 #if !CONFIG_TINYUSB_MSC_ENABLED
         return ESP_ERR_NOT_SUPPORTED;
 #else
-        if (isUsbMscInitialized())
+        if (usb_driver_initialized_)
             return ESP_OK;
+        // A previous teardown may have stopped USB but retained storage or
+        // staging after an error. Require cleanup before starting again.
+        if (isUsbMscInitialized())
+            return ESP_ERR_INVALID_STATE;
         if (isSdCardMounted())
             return ESP_ERR_INVALID_STATE;
 
@@ -370,15 +376,27 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
         {
             SdCardConfig sd_config{};
             sd_config.mount_filesystem = false;
+            sd_config.maximum_frequency_khz = CONFIG_T_PANEL_P4_USB_MSC_SD_FREQUENCY_KHZ;
             esp_err_t error = initializeSdCard(sd_config);
             if (error != ESP_OK)
                 return error;
             usb_msc_owns_sd_card_ = true;
         }
 
+        ESP_LOGI(kTag, "MSC DMA heap before staging: free=%u largest=%u",
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL)),
+                 static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL)));
+        esp_err_t error = ::bsp::detail::initializeUsbMscIo(sd_card_);
+        if (error != ESP_OK)
+        {
+            (void)deinitializeUsbMsc();
+            return error;
+        }
+        usb_msc_io_initialized_ = true;
+
         tinyusb_msc_driver_config_t driver_config{};
         driver_config.callback = onStorageEvent;
-        esp_err_t error = tinyusb_msc_install_driver(&driver_config);
+        error = tinyusb_msc_install_driver(&driver_config);
         if (error != ESP_OK)
         {
             (void)deinitializeUsbMsc();
@@ -398,6 +416,10 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
         error = tinyusb_msc_new_storage_sdmmc(&storage_config, &storage);
         if (error != ESP_OK)
         {
+            ESP_LOGE(kTag, "create MSC storage failed: %s; DMA free=%u largest=%u",
+                     esp_err_to_name(error),
+                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL)),
+                     static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL)));
             (void)deinitializeUsbMsc();
             return error;
         }
@@ -453,6 +475,13 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
                 usb_msc_driver_initialized_ = false;
         }
 
+        if (!usb_driver_initialized_ && usb_msc_storage_ == nullptr &&
+            !usb_msc_driver_initialized_ && usb_msc_io_initialized_)
+        {
+            ::bsp::detail::deinitializeUsbMscIo(sd_card_);
+            usb_msc_io_initialized_ = false;
+        }
+
         if (!isUsbMscInitialized() && usb_msc_owns_sd_card_)
         {
             usb_msc_owns_sd_card_ = false;
@@ -465,6 +494,6 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
     bool Board::isUsbMscInitialized() const noexcept
     {
         return usb_driver_initialized_ || usb_msc_driver_initialized_ ||
-               usb_msc_storage_ != nullptr;
+               usb_msc_storage_ != nullptr || usb_msc_io_initialized_;
     }
 }

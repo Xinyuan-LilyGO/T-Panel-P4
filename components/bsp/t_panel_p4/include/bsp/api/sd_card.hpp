@@ -11,6 +11,8 @@
         [[nodiscard]] bool isSdCardInitialized() const noexcept;
         [[nodiscard]] bool isSdCardMounted() const noexcept;
         // USB MSC 使用原始 SD 块设备；与本地文件系统访问互斥。
+        // 自动初始化时使用 BSP 配置的 SD 频率（默认 40 MHz），并管理 DMA 对齐中转缓冲区。
+        // 已初始化的原始 SD 卡保留原配置；MSC 分块大小在 sdkconfig 中设置。
         [[nodiscard]] esp_err_t initializeUsbMsc();
         [[nodiscard]] esp_err_t deinitializeUsbMsc();
         [[nodiscard]] bool isUsbMscInitialized() const noexcept;
@@ -38,5 +40,6 @@
         bool usb_driver_initialized_{};
         bool usb_msc_driver_initialized_{};
         bool usb_msc_owns_sd_card_{};
+        bool usb_msc_io_initialized_{};
 
 #endif

@@ -4,12 +4,19 @@ Standard、Round 和 Rect 都使用 ESP-IDF 组件 `t_panel_p4`。在工程根�
 `-HardwareVersion standard|round|rect` 选择板型；直接使用 CMake 时设置
 `T_PANEL_P4_HARDWARE_VERSION`。示例的组件依赖统一写成 `t_panel_p4`。
 
-| 要修改的内容 | 位置 |
-| --- | --- |
-| 整板初始化、I2C、XL9555 | [src/board.cpp](src/board.cpp) |
-| 充电和供电、显示、触摸、摄像头、音频、SD、LoRa | [src/](src/)，按外设修改对应文件 |
-| 板级引脚和接线常量 | [Standard](include/bsp/pins/standard.hpp) · [Round](include/bsp/pins/round.hpp) · [Rect](include/bsp/pins/rect.hpp) |
-| SDK 默认配置与板型说明 | [profiles/](profiles/) |
+| 要修改的内容                                   | 位置                                                                                                                |
+| ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| 整板初始化、I2C、XL9555                        | [src/board.cpp](src/board.cpp)                                                                                      |
+| 充电和供电、显示、触摸、摄像头、音频、SD、LoRa | [src/](src/)，按外设修改对应文件                                                                                    |
+| 板级引脚和接线常量                             | [Standard](include/bsp/pins/standard.hpp) · [Round](include/bsp/pins/round.hpp) · [Rect](include/bsp/pins/rect.hpp) |
+| SDK 默认配置与板型说明                         | [profiles/](profiles/)                                                                                              |
+
+三种板型的 `sdkconfig.lvgl.defaults` 默认使用 256 KiB L2、128 字节缓存行和
+128 字节 LVGL 绘图缓冲对齐，仅在示例声明 LVGL 依赖时加载。
+Standard/Round 的板级 `sdkconfig.defaults` 同时关闭
+`CONFIG_ESP_HOSTED_USE_MEMPOOL`，通信缓冲按需分配，以保留内部 DMA 内存。
+项目按板级、LVGL、示例的顺序加载默认值；示例可覆盖 BSP 设置。已有构建目录的
+`sdkconfig` 会保留显式选择，需在 `menuconfig` 中更新或使用新的构建目录。
 
 应用使用 `<bsp/api/board.hpp>` 和 `bsp::Board`；需要读取当前板型引脚时使用
 `<bsp/pins/pins.hpp>` 和 `bsp::pins`。板型专用类型仍保留在各自的命名空间中。
@@ -24,13 +31,13 @@ Standard、Round 和 Rect 都使用 ESP-IDF 组件 `t_panel_p4`。在工程根�
 `include/bsp/` 的公共头文件保持直接可引用；`api/` 只用于按实现文件拆分
 `Board` 的成员声明：
 
-| 目录 | 内容 | 对应实现 |
-| --- | --- | --- |
-| `api/board.hpp`、`hardware.hpp` | Board 配置、设备视图、板型选择和编译期宏 | `src/board.cpp`、构建配置与所有 BSP |
-| `pins/pins.hpp`、`pins/*.hpp` | 当前板型引脚分发和 Standard/Round/Rect 接线常量 | `src/board.cpp` 与各外设 `src/*.cpp` |
-| `api/touch.hpp` | 三种触摸控制器的统一抽象 | `src/touch.cpp` |
-| `api/slave_c5.hpp` | ESP32-C5 从机、Wi-Fi 和蓝牙控制器 | `src/slave_c5.cpp` |
-| `api/*.hpp` | 按源文件拆分的 Board 成员声明；每个文件内部标注 public/private 区域 | 同名 `src/*.cpp` |
+| 目录                            | 内容                                                                | 对应实现                             |
+| ------------------------------- | ------------------------------------------------------------------- | ------------------------------------ |
+| `api/board.hpp`、`hardware.hpp` | Board 配置、设备视图、板型选择和编译期宏                            | `src/board.cpp`、构建配置与所有 BSP  |
+| `pins/pins.hpp`、`pins/*.hpp`   | 当前板型引脚分发和 Standard/Round/Rect 接线常量                     | `src/board.cpp` 与各外设 `src/*.cpp` |
+| `api/touch.hpp`                 | 三种触摸控制器的统一抽象                                            | `src/touch.cpp`                      |
+| `api/slave_c5.hpp`              | ESP32-C5 从机、Wi-Fi 和蓝牙控制器                                   | `src/slave_c5.cpp`                   |
+| `api/*.hpp`                     | 按源文件拆分的 Board 成员声明；每个文件内部标注 public/private 区域 | 同名 `src/*.cpp`                     |
 
 因此新代码直接使用 `<bsp/api/board.hpp>`、`<bsp/pins/pins.hpp>`、`<bsp/api/touch.hpp>`
 和 `<bsp/api/slave_c5.hpp>`；这些路径就是实际头文件，不再经过重复目录转发。
@@ -43,8 +50,9 @@ static bsp::Board board;
 
 void app_main()
 {
-    // 需要无 SD 卡启动时传入 false；否则可直接调用 initialize()。
-    ESP_ERROR_CHECK(board.initialize(false));
+    // 每个设备独立初始化；失败只记录，不会回滚其他已成功设备。
+    const esp_err_t board_result = board.initialize();
+    (void)board_result;
 
     // 设备句柄和控制器指针均由 Board 借用，释放或重新初始化后应重新获取。
     if (auto *touch = board.touchController())
@@ -61,29 +69,111 @@ void app_main()
 }
 ```
 
-`board.initialize()` 初始化整板；传入 `false`（`board.initialize(false)`）可跳过
-SD 卡初始化，适合必须在无卡时启动的应用。也可单独调用 `initializeDisplay()`、
-`initializeCamera()` 等方法，BSP 会准备该外设所需的公共资源。
+`board.initialize()` 初始化整板并尝试 SD 卡；每个设备失败后仍会继续初始化
+后续设备，不会回滚已经成功的设备。函数返回首个错误，
+`board.initializationResults(count)` 可读取本次每个设备的结果，适合在屏幕上
+显示故障设备。也可单独调用 `initializeDisplay()`、`initializeCamera()` 等方法，
+BSP 会准备该外设所需的公共资源。
 `board.devices()` 返回已初始化设备的指针快照；未初始化的设备返回空指针，
 设备释放或重新初始化后应重新获取。
 
 屏幕、触摸芯片和上电时序等硬件差异在对应外设源码中按板型选择。
 Rect 没有 XL9555、LR2021 和 ESP32-C5，构建时会排除不适用的功能。
 
+## USB MSC 与 SD 卡写入优化
+
+应用启用 `CONFIG_TINYUSB_MSC_ENABLED=y` 后，只需调用：
+
+```cpp
+ESP_ERROR_CHECK(board.initializeUsbMsc());
+// 结束电脑端复制并安全弹出磁盘后，才可关闭 MSC。
+ESP_ERROR_CHECK(board.deinitializeUsbMsc());
+```
+
+`initializeUsbMsc()` 在需要时初始化四位原始 SD 卡，默认最高 40 MHz，不挂载
+本地 FAT 文件系统。频率由 **Component config > T-Panel-P4 BSP USB MSC >
+SDMMC maximum clock for USB MSC**
+(`CONFIG_T_PANEL_P4_USB_MSC_SD_FREQUENCY_KHZ`) 设置，可改回 20000。
+以启动时的 `Speed` 信息为准，卡可能协商到更低频率。已有原始 SD 卡会沿用
+调用方的配置；已挂载本地文件系统时返回 `ESP_ERR_INVALID_STATE`，应用应先
+停止音乐、录音、文件浏览等本地访问并释放 SD 卡，再切换所有者。
+普通 `initializeSdCard()` 的默认频率仍为 20 MHz。
+
+三个 BSP profile 默认选择 USB DMA 和 32768 字节 MSC FIFO；USB MSC 功能
+本身仍由应用选择启用。FIFO 是 TinyUSB 的**编译期配置**，不能在运行时由
+`initializeUsbMsc()` 改写。已有构建目录需在 `menuconfig` 确认
+`CONFIG_TINYUSB_MODE_DMA=y`、`CONFIG_TINYUSB_MSC_BUFSIZE=32768`；新默认值
+不会覆盖已保存的 sdkconfig。示例不要再单独指定 8192 覆盖 BSP 默认值。
+
+BSP 的 `src/usb_msc_io.cpp` 使用链接包装处理当前 MSC 卡的 SD 写入。
+`initializeUsbMsc()` 申请一块 FIFO 大小的内部 DMA 中转内存，按 ESP-IDF
+报告的缓存要求对齐（本次无 LVGL 测试为 64 字节，实际要求可随构建变化）。
+仅在源缓冲不满足 SDMMC 对齐要求时复制，保留多扇区写入。缓冲区访问与
+释放受互斥锁保护；其他卡的写入继续调用原驱动。该实现保持现有中转方案，
+不直接修改 `managed_components` 或 ESP-IDF，也不引入异步写回缓存。
+默认增加 32 KiB 内部 DMA 内存，分配失败返回 `ESP_ERR_NO_MEM`。
+
+`esp_tinyusb 2.0.0` 的 SD 存储构造函数还存在一个分配倍数错误：
+`heap_caps_aligned_calloc(align, sizeof(storage), sizeof(uint32_t), caps)`
+会申请四倍对象大小，32 KiB FIFO 下约为 128 KiB 连续 DMA 内存。BSP 的
+`cmake/tinyusb_msc_storage.cmake` 在构建目录生成该源文件的修正版，并让
+TinyUSB 目标编译它，将分配改为一个对象（约 32 KiB）。下载的原文件保持
+不变，修补随 BSP 纳入版本管理；未知版本的源码布局会在配置时要求检查，
+避免静默漏掉修补。工厂 UI 中约可减少 96 KiB 的多余 DMA 内存需求。
+MSC 启动还会打印 DMA 空闲总量和最大连续块，帮助区分内存不足与碎片。
+
+停止时先卸载 USB 驱动，再删除 MSC 存储和驱动，成功后才释放中转缓冲区；
+初始化失败也按相同顺序清理。只有由 MSC 自动创建的 SD 卡随 MSC 一起释放；
+调用方预先初始化的原始卡仍由调用方负责。USB MSC 使用全局后端，应用只应
+保留一个 MSC 所有者，Board 初始化/释放操作应由应用串行调用。
+
+### 定位与调参流程
+
+1. 用 USB Device Tree Viewer 确认协商为 High-Speed 480 Mbps；这只是链路速率。
+2. 用读卡器测试同一张卡、同一个大文件，先排除卡本身写入缓慢。
+3. 使用独立 `usb_msc` 示例排除工厂应用负载，检查写缓冲区是否满足 SDMMC
+   对齐要求。不对齐时，当前 IDF 会退化成单扇区中转写入。
+4. 修复对齐后，保持 20 MHz 对比 8 KiB 和 32 KiB 分块，再保持 32 KiB
+   对比 20 MHz 和 40 MHz；每次只改变一个参数。
+5. 在 **T-Panel-P4 BSP USB MSC** 中打开
+   `CONFIG_T_PANEL_P4_USB_MSC_DIAGNOSTICS`，I/O 期间约每两秒记录一次
+   `READ`/`WRITE`，停止时输出剩余统计。`staged` 是中转次数，`unaligned`
+   是最终提交给 SDMMC 仍不对齐的次数，`errors` 是驱动返回错误次数，
+   `max_sectors` 是单次最大扇区数。`sd_KiB_s` 是字节数除以驱动调用耗时
+   （写入含中转拷贝），不等于电脑端文件复制速度。诊断默认关闭。
+
+2026-12-03，在 Standard、ESP-IDF 5.5.3、同一张替换后的 SD 卡上，电脑写入
+大文件的对比结果如下。原始卡在读卡器中也只有约 500 KB/s，替换卡在读卡器
+中约 15 MB/s。USB 始终为 High-Speed。
+
+| 配置 | 电脑端约写速 |
+| --- | ---: |
+| 原始未对齐写缓冲区、8 KiB、20 MHz | 0.4 MB/s |
+| 对齐中转、8 KiB、20 MHz | 3 MB/s |
+| 对齐中转、32 KiB、20 MHz | 6 MB/s |
+| 对齐中转、32 KiB、40 MHz | 9 MB/s |
+
+最后一组协商为 40 MHz／四位，统计约 95 MB 数据，最大 64 扇区／次，
+无未对齐提交、无驱动报告错误，驱动计时约 11337 KiB/s。这是迁移前的
+Standard 短时实测，不代表所有板型或卡的保证速度；按用户要求未完成
+重新挂载后的哈希校验，也未完成长时间稳定性验证。迁移后仍需按相同流程
+进行板上回归。40 MHz／四位的 SD 总线原始上限为 20 MB/s，不能用 USB
+480 Mbps（60 MB/s 原始速率）推断 SD 文件写速。
+
 ## ESP32-C5 从机
 
 Standard / Round BSP 内置 `bsp::Esp32c5Slave`，实现 ESP-Hosted SDIO
 传输、从机身份和固件校验、Wi-Fi Station、Bluetooth Controller 以及传输
-故障恢复。C5 物理供电和复位仍由 `bsp::Board` 管理；使用从机 API 前先调用
-`board.initializePower()`。
+故障恢复。C5 物理供电、复位和从机传输初始化均由 `bsp::Board` 管理；调用
+`board.initialize()` 后即可通过 `board.esp32c5()` 使用从机 API。
 
 项目随附的从机固件为
 `firmware/slave-c5/esp32c5_slave_2.12.13.bin`，版本为 **ESP-Hosted 2.12.13**。
 P4 主机 BSP 同样固定使用 `espressif/esp_hosted` 2.12.13 和
 `espressif/esp_wifi_remote` 1.6.4。C5 固件至少应与主机保持相同的 ESP-Hosted
 大版本；如需强制主机和从机版本完全一致，可将
-`Esp32c5Config::require_exact_hosted_version` 设为 `true`。使用从机 API 前先
-调用 `board.initializePower()`，完成从机初始化后再按生命周期顺序反初始化。
+`Esp32c5Config::require_exact_hosted_version` 设为 `true`。板级初始化会记录
+C5 的错误并继续其他设备；生命周期结束时由 `Board::deinitialize()` 负责释放。
 
 `Esp32c5Slave` 仅在 Standard / Round 构建；Rect 没有该从机和对应 API。
 
@@ -98,13 +188,13 @@ Standard / Round 不编译该文件，也不暴露传感器类型或接口。
 修改配置需先反初始化。组合初始化失败时只回滚本次新建的传感器。
 Rect 的整板 `initialize()` / `isInitialized()` 包含这两个传感器。
 
-| 配置 | 默认值 / 说明 |
-| --- | --- |
-| QMI8658C 地址 | 7-bit `0x6A`；无应答时尝试 `0x6B`，也支持指定 `0x6B` 为首选；`try_alternate_i2c_address=false` 固定地址，总线超时不回退 |
-| QMC6309 地址 | 7-bit `0x7C` |
-| I2C 速率 / 超时 | 两者均为 400 kHz / 100 ms；支持 1～400000 Hz、1～INT_MAX ms；超时为单次传输参数，初始化含复位等待和多次传输 |
-| QMI8658C 测量 | 加速度 ±4 g、角速度 ±512 °/s，两者均为 125 Hz |
-| QMC6309 测量 | 连续测量、±8 gauss、50 Hz、8 倍过采样；可通过 `config.qmc6309.sensor` 修改 |
+| 配置            | 默认值 / 说明                                                                                                           |
+| --------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| QMI8658C 地址   | 7-bit `0x6A`；无应答时尝试 `0x6B`，也支持指定 `0x6B` 为首选；`try_alternate_i2c_address=false` 固定地址，总线超时不回退 |
+| QMC6309 地址    | 7-bit `0x7C`                                                                                                            |
+| I2C 速率 / 超时 | 两者均为 400 kHz / 100 ms；支持 1～400000 Hz、1～INT_MAX ms；超时为单次传输参数，初始化含复位等待和多次传输             |
+| QMI8658C 测量   | 加速度 ±4 g、角速度 ±512 °/s，两者均为 125 Hz                                                                           |
+| QMC6309 测量    | 连续测量、±8 gauss、50 Hz、8 倍过采样；可通过 `config.qmc6309.sensor` 修改                                              |
 
 读取接口返回 `esp_err_t`；未初始化时返回 `ESP_ERR_INVALID_STATE`。
 QMI 数据读取返回最新寄存器值，不等待 data-ready；QMC 无新数据时也返回
@@ -135,15 +225,15 @@ GPIO21 控制 EN。Standard / Round 不编译该文件，也不暴露马达接�
 开环且不自动校准。配置应匹配连接的执行器；LRA 使用库 6，其电压寄存器计算
 不同于 ERM。BSP 不根据马达接口推断执行器型号。
 
-| API | 行为 |
-| --- | --- |
-| `playMotorEffect(id)` | 停止旧输出，播放一个内置效果 |
-| `playMotorSequence(effects, count)` | 播放 1～8 个效果，单项 ID 为 1～117；不接受等待编码或终止符 |
-| `setMotorRealtimeValue(value)` | RTP 正向寄存器值 0～127；0 停止并待机，非零持续驱动；更新已有 RTP 时不经过待机 |
-| `stopMotor()` | 清除 GO、将 RTP 清零，再进入待机；即使某项失败也尝试后续停止步骤 |
-| `readMotorPlaying(playing)` | 内部触发模式查 GO，RTP 模式查输出值，待机返回 false；其他底层模式返回 `ESP_ERR_NOT_SUPPORTED` |
-| `readMotorStatus(status)` | 读取 DRV2605 原始状态寄存器 |
-| `drv2605()` / `devices().drv2605` | 借用初始化后的驱动；未就绪为 `nullptr` |
+| API                                 | 行为                                                                                          |
+| ----------------------------------- | --------------------------------------------------------------------------------------------- |
+| `playMotorEffect(id)`               | 停止旧输出，播放一个内置效果                                                                  |
+| `playMotorSequence(effects, count)` | 播放 1～8 个效果，单项 ID 为 1～117；不接受等待编码或终止符                                   |
+| `setMotorRealtimeValue(value)`      | RTP 正向寄存器值 0～127；0 停止并待机，非零持续驱动；更新已有 RTP 时不经过待机                |
+| `stopMotor()`                       | 清除 GO、将 RTP 清零，再进入待机；即使某项失败也尝试后续停止步骤                              |
+| `readMotorPlaying(playing)`         | 内部触发模式查 GO，RTP 模式查输出值，待机返回 false；其他底层模式返回 `ESP_ERR_NOT_SUPPORTED` |
+| `readMotorStatus(status)`           | 读取 DRV2605 原始状态寄存器                                                                   |
+| `drv2605()` / `devices().drv2605`   | 借用初始化后的驱动；未就绪为 `nullptr`                                                        |
 
 播放接口为非阻塞，RTP 不带自动停止定时器；应用控制持续时间并明确停止。
 `readMotorPlaying()` 表示芯片驱动状态，不测量马达实际运动。
@@ -162,12 +252,12 @@ Rect 的整板 `initialize()` / `isInitialized()` 包含马达，整板释放和
 三种板型共用 `bsp::DisplayConfig` 和 `Board::initializeDisplay(config)`。
 无参调用使用相同的默认值：RGB888 输入、2 个帧缓冲、24 位面板输出。
 
-| 参数 | 默认值 | 支持的值 |
-| --- | --- | --- |
-| `in_color_format` | `LCD_COLOR_FMT_RGB888` | RGB565、RGB666、RGB888 |
-| `frame_buffer_count` | 2 | 1～3 |
-| `bits_per_pixel` | 24 | 16、18、24 |
-| `read_display_id` | standard/round：`true`；rect：`false` | 可选的面板诊断读取；rect 使用带超时的 ID 查询并记录 DSI 状态，其他板型使用驱动的 ID 读取 |
+| 参数                 | 默认值                                | 支持的值                                                                                 |
+| -------------------- | ------------------------------------- | ---------------------------------------------------------------------------------------- |
+| `in_color_format`    | `LCD_COLOR_FMT_RGB888`                | RGB565、RGB666、RGB888                                                                   |
+| `frame_buffer_count` | 2                                     | 1～3                                                                                     |
+| `bits_per_pixel`     | 24                                    | 16、18、24                                                                               |
+| `read_display_id`    | standard/round：`true`；rect：`false` | 可选的面板诊断读取；rect 使用带超时的 ID 查询并记录 DSI 状态，其他板型使用驱动的 ID 读取 |
 
 `in_color_format` 决定帧缓冲及绘图数据的存储格式；`bits_per_pixel` 决定
 面板 COLMOD 和 DSI 输出格式。目标芯片为 ESP32-P4 v3 及以上时，两者可
@@ -196,15 +286,15 @@ RGB565 输入每像素占 2 字节，RGB888 占 3 字节；RGB666 按 ESP-IDF �
 `touchController()` 与 `devices().touch` 返回同一个借用对象；读取触摸数据时
 无需选择 Jadard、GT911 或 ILI9882 类型。
 
-| 参数 | 默认值 / 校验 |
-| --- | --- |
-| `i2c_address` | Standard `0x68`；Round `0x5D`（也支持 `0x14`）；Rect `0x41`，均为 7-bit 地址 |
-| `i2c_frequency_hz` | Standard 200 kHz；Round 100 kHz；Rect 400 kHz；允许 1～400000 Hz |
-| `perform_hardware_reset` | `true`；Round 地址回退时会为备用地址再复位一次，其他板型只复位一次 |
-| `perform_software_reset` | `false`；可显式开启，Round 不支持，开启会返回 `ESP_ERR_NOT_SUPPORTED` |
-| `interrupt_trigger` | Standard/Round `GPIO_INTR_NEGEDGE`；Rect `GPIO_INTR_POSEDGE`，支持下降沿、上升沿、双边沿 |
-| `interrupt_handler` / `interrupt_argument` | ISR 回调及参数，默认空，允许轮询读取 |
-| `try_alternate_i2c_address` | `true`，仅 Round 有效；首选地址无应答时尝试另一个 GT911 地址一次，设为 `false` 可固定地址 |
+| 参数                                       | 默认值 / 校验                                                                             |
+| ------------------------------------------ | ----------------------------------------------------------------------------------------- |
+| `i2c_address`                              | Standard `0x68`；Round `0x5D`（也支持 `0x14`）；Rect `0x41`，均为 7-bit 地址              |
+| `i2c_frequency_hz`                         | Standard 200 kHz；Round 100 kHz；Rect 400 kHz；允许 1～400000 Hz                          |
+| `perform_hardware_reset`                   | `true`；Round 地址回退时会为备用地址再复位一次，其他板型只复位一次                        |
+| `perform_software_reset`                   | `false`；可显式开启，Round 不支持，开启会返回 `ESP_ERR_NOT_SUPPORTED`                     |
+| `interrupt_trigger`                        | Standard/Round `GPIO_INTR_NEGEDGE`；Rect `GPIO_INTR_POSEDGE`，支持下降沿、上升沿、双边沿  |
+| `interrupt_handler` / `interrupt_argument` | ISR 回调及参数，默认空，允许轮询读取                                                      |
+| `try_alternate_i2c_address`                | `true`，仅 Round 有效；首选地址无应答时尝试另一个 GT911 地址一次，设为 `false` 可固定地址 |
 
 非法地址、速率或中断触发方式在操作硬件前返回 `ESP_ERR_INVALID_ARG`。
 地址配置不会改变芯片支持的地址范围。Round 在硬件复位时通过 INT 电平选择
@@ -242,18 +332,18 @@ Rect 在复位后先探测 `0x41`。ILI9882 的 ICE 芯片 ID 查询属于可选
 检测、CHGLED 和中断。初始化会检查共享 I2C，总线尚未初始化时自动创建。
 Standard / Round 还会准备 XL9555 并开启 C5/audio/LCD 电源。
 
-| 参数 | 默认值 |
-| --- | --- |
-| `input_current_limit_ma` / `input_voltage_limit_mv` | 1500 mA / 4600 mV |
-| `minimum_system_voltage_mv` | 3500 mV |
-| `charge_voltage_mv` / `charge_current_ma` | 4200 mV / 512 mA |
-| `precharge_current_ma` / `trickle_current_ma` / `termination_current_ma` | 128 / 64 / 128 mA |
-| `enable_charge_termination` / `enable_charger` | 开启 |
-| `enable_adc` / `enable_fuel_gauge` / `enable_battery_detection` | 开启 |
-| `enable_bc12_detection` / `enable_type_c_detection` | 开启 |
-| `enable_charge_led` / `charge_led_output_type` / `charge_led_mode` | 开启 / 开漏 / Type A |
-| `charge_led_cfg_state` | 高阻，仅 CFG 模式使用 |
-| `enable_interrupt` / `interrupt_mask` | 关闭 / `0xFFFFFFFFU` |
+| 参数                                                                     | 默认值                |
+| ------------------------------------------------------------------------ | --------------------- |
+| `input_current_limit_ma` / `input_voltage_limit_mv`                      | 1500 mA / 4600 mV     |
+| `minimum_system_voltage_mv`                                              | 3500 mV               |
+| `charge_voltage_mv` / `charge_current_ma`                                | 4200 mV / 512 mA      |
+| `precharge_current_ma` / `trickle_current_ma` / `termination_current_ma` | 128 / 64 / 128 mA     |
+| `enable_charge_termination` / `enable_charger`                           | 开启                  |
+| `enable_adc` / `enable_fuel_gauge` / `enable_battery_detection`          | 开启                  |
+| `enable_bc12_detection` / `enable_type_c_detection`                      | 开启                  |
+| `enable_charge_led` / `charge_led_output_type` / `charge_led_mode`       | 开启 / 开漏 / Type A  |
+| `charge_led_cfg_state`                                                   | 高阻，仅 CFG 模式使用 |
+| `enable_interrupt` / `interrupt_mask`                                    | 关闭 / `0xFFFFFFFFU`  |
 
 充电数值由 AXP517 驱动检查范围并按寄存器步进量化；部分数值会向下取整，
 不支持的目标电压或超范围配置会返回错误。
@@ -307,10 +397,10 @@ RGB 格式由 ESP32-P4 ISP 生成。重新配置失败时的回滚及管线恢�
 三种板型共用 `src/audio.cpp` 的 `esp_codec_dev` 驱动实现。板级文件仅描述
 引脚和输入芯片组合（`pins::audioCaptureUsesEs7210`）：
 
-| 板型 | 输出 | 输入 |
-| --- | --- | --- |
-| Standard / Round | ES8389 DAC | ES8389 ADC |
-| Rect | ES8389 DAC | ES7210 MIC1 / MIC2，可选 MIC3 播放参考 |
+| 板型             | 输出       | 输入                                   |
+| ---------------- | ---------- | -------------------------------------- |
+| Standard / Round | ES8389 DAC | ES8389 ADC                             |
+| Rect             | ES8389 DAC | ES7210 MIC1 / MIC2，可选 MIC3 播放参考 |
 
 默认格式为 48 kHz、16-bit、立体声、384× MCLK。ES8389 使用 7-bit I2C
 地址 `0x10`，ES7210 使用 `0x40`。初始化包含 I2C 探测重试、提前开启 I2S

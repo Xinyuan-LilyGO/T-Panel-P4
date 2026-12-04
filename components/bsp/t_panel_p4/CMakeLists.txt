@@ -7,6 +7,7 @@ set(BSP_SRCS
     src/power.cpp
     src/recording.cpp
     src/sd_card.cpp
+    src/usb_msc_io.cpp
     src/touch.cpp
 )
 
@@ -21,6 +22,7 @@ set(BSP_REQUIRES
     esp_driver_sdmmc
     esp_hw_support
     esp_lcd
+    esp_mm
     esp_timer
     fatfs
     freertos
@@ -62,3 +64,13 @@ idf_component_register(
 )
 
 target_compile_features(${COMPONENT_LIB} PUBLIC cxx_std_17)
+
+# Keep the allocation fix and alignment workaround in the BSP, without editing
+# downloaded TinyUSB or ESP-IDF sources. Only the active MSC card is staged.
+if(CONFIG_TINYUSB_MSC_ENABLED)
+    include("${CMAKE_CURRENT_LIST_DIR}/cmake/tinyusb_msc_storage.cmake")
+    target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=sdmmc_write_sectors")
+    if(CONFIG_T_PANEL_P4_USB_MSC_DIAGNOSTICS)
+        target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=sdmmc_read_sectors")
+    endif()
+endif()

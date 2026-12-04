@@ -2,3 +2,24 @@
 # SPI-HD option. ESP-IDF 5.5 provides IDF_VERSION to kconfgen but does not
 # define the make-style macro consumed by that component.
 ESP_IDF_VERSION = 5.5
+
+menu "T-Panel-P4 BSP USB MSC"
+    depends on TINYUSB_MSC_ENABLED
+
+    config T_PANEL_P4_USB_MSC_SD_FREQUENCY_KHZ
+        int "SDMMC maximum clock for USB MSC (kHz)"
+        range 400 40000
+        default 40000
+        help
+            Used when Board::initializeUsbMsc() initializes the raw SD card.
+            An already initialized raw card keeps its existing configuration.
+            The actual negotiated clock is printed during card initialization.
+
+    config T_PANEL_P4_USB_MSC_DIAGNOSTICS
+        bool "Log SDMMC throughput during USB MSC I/O"
+        default n
+        help
+            Report read/write calls, staging copies, alignment, errors and
+            SDMMC call timing about every two seconds while I/O is active.
+            This timing is not the end-to-end host file-copy speed.
+endmenu
