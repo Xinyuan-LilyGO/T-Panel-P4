@@ -1,9 +1,17 @@
 CONFIG_IDF_TARGET="esp32p4"
 CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
-CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="main/examples/lvgl_fps_test/partitions.csv"
 CONFIG_LV_BUILD_DEMOS=y
 CONFIG_LV_USE_DEMO_BENCHMARK=y
 CONFIG_LV_DEMO_BENCHMARK_ALIGNED_FONTS=y
+# Use RGB888 for the benchmark's native RGB assets on every hardware profile.
+CONFIG_LV_COLOR_DEPTH_16=n
+CONFIG_LV_COLOR_DEPTH_24=y
+# Cache, draw-buffer alignment, and Hosted allocation policy come from the BSP.
+# Reduce the number of chunks used by large opacity layers. This is a
+# benchmark-specific PSRAM tradeoff; keep the shared UI profile at 64 KiB.
+CONFIG_LV_DRAW_LAYER_SIMPLE_BUF_SIZE=262144
 CONFIG_LV_USE_SYSMON=y
 CONFIG_LV_USE_PERF_MONITOR=y
 CONFIG_PDL_LOG_ENABLE=y

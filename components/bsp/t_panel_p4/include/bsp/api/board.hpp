@@ -21,6 +21,9 @@
 #include <bsp/hardware.hpp>
 #include <bsp/pins/pins.hpp>
 #include <bsp/api/touch.hpp>
+#if !T_PANEL_P4_BSP_IS_RECT
+#include <bsp/api/slave_c5.hpp>
+#endif
 
 // C++ 容器与原子状态。
 #include <array>
@@ -243,11 +246,11 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
         i2s_mclk_multiple_t mclk_multiple{I2S_MCLK_MULTIPLE_384};
         i2s_slot_mode_t slot_mode{I2S_SLOT_MODE_STEREO};
         i2s_std_slot_mask_t slot_mask{I2S_STD_SLOT_BOTH};
-        int dma_descriptor_count{8};
+        int dma_descriptor_count{4};
         int dma_frames_per_descriptor{512};
         float output_volume_db{0.0F};
         AudioMicrophoneGain microphone_gain{AudioMicrophoneGain::db12_5};
-        bool no_dac_reference{false};
+        bool no_dac_reference{true};
         bool enable_capture{true};
         bool enable_speaker{true};
         // Rect only: capture MIC1, MIC2 and MIC3 playback reference as 16-bit PCM.
@@ -352,6 +355,9 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
         // playback rejects a known source rate that does not match it.
         bool allow_resample{false};
         bool reject_unknown_format{false};
+        // Output (right - left) / 2 on both channels (requires 16-bit stereo PCM).
+        // For replaying two microphones with opposite polarity through a mono speaker.
+        bool difference_mono{false};
     };
 
     enum class MusicState : std::uint8_t
@@ -560,6 +566,7 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
 #endif
 #if !T_PANEL_P4_BSP_IS_RECT
         LR2021 *lr2021{};
+        Esp32c5Slave *esp32c5{};
 #endif
         // ESP-IDF 原生句柄：显示、音频和存储。
         esp_lcd_panel_handle_t display_panel{};
@@ -570,6 +577,14 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
         i2s_chan_handle_t i2s_tx{};
         i2s_chan_handle_t i2s_rx{};
         sdmmc_card_t *sd_card{};
+    };
+
+    // Result of one device initialization attempt. The name points to a
+    // board-owned string literal and remains valid for the lifetime of Board.
+    struct InitializationResult
+    {
+        const char *name{};
+        esp_err_t error{ESP_OK};
     };
 
     // 统一硬件资源所有者；生命周期操作须由调用方串行执行。
@@ -599,16 +614,19 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
         Board &operator=(const Board &) = delete;
 
         // Initializes every default peripheral, including the SD card. Existing devices
-        // keep their configuration. On failure, newly created peripherals are rolled
-        // back; shared bus/power stay available for retry until deinitialize(). Serialize
-        // lifecycle calls externally.
+        // keep their configuration. Each device is attempted independently; a failure is
+        // logged and does not roll back devices that initialized successfully or prevent
+        // later devices from being attempted. The first error is returned for callers
+        // that need a summary, while initializationResults() exposes every result.
         [[nodiscard]] esp_err_t initialize();
-        // Initializes the board while optionally leaving the SD card uninitialized. This
-        // is useful for applications that must boot without a card; the other default
-        // peripherals keep the same ordering and rollback behavior.
-        [[nodiscard]] esp_err_t initialize(bool initialize_sd_card);
         [[nodiscard]] esp_err_t deinitialize();
         [[nodiscard]] bool isInitialized() const noexcept;
+
+        // Results from the most recent initialize() call. The returned array is valid
+        // until the next initialize() call or Board destruction. Results are ordered in
+        // initialization order and include successful devices as well as failures.
+        [[nodiscard]] const std::array<InitializationResult, 12> &initializationResults(
+            std::size_t &count) const noexcept;
 
         // ========================================================================
         // 3.2 共享总线与 IO 扩展 API：src/board.cpp
@@ -632,6 +650,17 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
         // the initialized controller; deinitialize first to apply a new config.
         [[nodiscard]] esp_err_t initializePower();
         [[nodiscard]] esp_err_t initializePower(const PowerConfig &config);
+#if !T_PANEL_P4_BSP_IS_RECT
+        // ESP32-C5 is owned by Board and is initialized as part of initialize().
+        // Applications may update the configuration before the board startup pass.
+        [[nodiscard]] Esp32c5Slave *esp32c5() noexcept;
+        [[nodiscard]] const Esp32c5Slave *esp32c5() const noexcept;
+        [[nodiscard]] Esp32c5Config &esp32c5Config() noexcept;
+        [[nodiscard]] esp_err_t initializeEsp32c5();
+        [[nodiscard]] esp_err_t initializeEsp32c5(const Esp32c5Config &config);
+        [[nodiscard]] esp_err_t deinitializeEsp32c5();
+        [[nodiscard]] bool isEsp32c5Initialized() const noexcept;
+#endif
 
         // Board power-down and sleep control: src/board.cpp
         // ========================================================================
@@ -766,6 +795,14 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
 #include <bsp/api/touch.hpp>
 #undef BSP_BOARD_API_PRIVATE
 
+#if !T_PANEL_P4_BSP_IS_RECT
+        Esp32c5Slave esp32c5_;
+        Esp32c5Config esp32c5_config_{};
+#endif
+
+        std::array<InitializationResult, 12> initialization_results_{};
+        std::size_t initialization_result_count_{};
+
     };
 }
 
@@ -774,6 +811,7 @@ namespace bsp
 {
     using Board = T_PANEL_P4_BSP_NAMESPACE::Board;
     using Devices = T_PANEL_P4_BSP_NAMESPACE::Devices;
+    using InitializationResult = T_PANEL_P4_BSP_NAMESPACE::InitializationResult;
     using DisplayConfig = T_PANEL_P4_BSP_NAMESPACE::DisplayConfig;
     using TouchConfig = T_PANEL_P4_BSP_NAMESPACE::TouchConfig;
 #if T_PANEL_P4_BSP_IS_RECT

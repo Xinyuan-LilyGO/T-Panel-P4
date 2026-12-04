@@ -347,7 +347,7 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
 #if T_PANEL_P4_BSP_IS_STANDARD
         panel_config.color_order = LCD_RGB_ELEMENT_ORDER_RGB;
 #elif T_PANEL_P4_BSP_IS_ROUND
-        panel_config.color_order = LCD_RGB_ELEMENT_ORDER_BGR;
+        panel_config.color_order = LCD_RGB_ELEMENT_ORDER_RGB;
 #elif T_PANEL_P4_BSP_IS_RECT
         panel_config.color_order = LCD_RGB_ELEMENT_ORDER_BGR;
 #endif

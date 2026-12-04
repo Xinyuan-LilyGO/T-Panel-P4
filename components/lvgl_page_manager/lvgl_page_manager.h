@@ -94,6 +94,9 @@ typedef enum {
     PAGE_SENSOR,
     PAGE_SELF_TEST,
     PAGE_SELF_TEST_RUN,
+    PAGE_CALCULATOR,
+    PAGE_WEATHER,
+    PAGE_BLE_RADAR,
     PAGE_SIZE,
 } PageType;
 
@@ -189,6 +192,10 @@ typedef struct device_switch {
 } device_switch_t;
 
 rt_err_t ui_init(void);
+#if defined(LV_PM_EXTERNAL_LOOP)
+/* Call from the desktop main thread; all UI access stays on this thread. */
+uint32_t ui_process(void);
+#endif
 
 rt_err_t ui_page_register(const Page *page);
 rt_err_t ui_page_switch(PageType id);

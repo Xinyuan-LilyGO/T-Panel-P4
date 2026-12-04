@@ -12,6 +12,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <lvgl.h>
+#include "touch_ui.hpp"
 
 #include <pdl/core/status.hpp>
 
@@ -121,11 +122,7 @@ void readTouch(lv_indev_t *input_device, lv_indev_data_t *input_data)
         app->last_x = x;
         app->last_y = y;
         app->has_coordinate = true;
-        lv_label_set_text_fmt(
-            app->coordinate_label,
-            "X: %u  Y: %u",
-            static_cast<unsigned int>(x),
-            static_cast<unsigned int>(y));
+        lvgl_touch::update_coordinate(app->coordinate_label, x, y);
     }
 }
 
@@ -191,26 +188,8 @@ esp_err_t initializeLvgl(Application &app)
     lv_indev_set_user_data(input_device, &app);
     lv_indev_set_read_cb(input_device, readTouch);
 
-    lv_obj_t *screen = lv_screen_active();
-    lv_obj_set_style_bg_color(screen, lv_color_hex(0xF1F3F5), LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(screen, LV_OPA_COVER, LV_PART_MAIN);
-
-    app.coordinate_label = lv_label_create(screen);
-    ESP_RETURN_ON_FALSE(
-        app.coordinate_label != nullptr,
-        ESP_ERR_NO_MEM,
-        kTag,
-        "Create coordinate label failed");
-    lv_label_set_text(app.coordinate_label, "X: ---  Y: ---");
-    lv_obj_set_style_text_color(
-        app.coordinate_label,
-        lv_color_hex(0x111827),
-        LV_PART_MAIN);
-    lv_obj_set_style_text_font(
-        app.coordinate_label,
-        &lv_font_montserrat_24,
-        LV_PART_MAIN);
-    lv_obj_align(app.coordinate_label, LV_ALIGN_TOP_LEFT, 16, 16);
+    app.coordinate_label = lvgl_touch::create_ui();
+    ESP_RETURN_ON_FALSE(app.coordinate_label != nullptr, ESP_ERR_NO_MEM, kTag, "Create coordinate label failed");
 
     lv_timer_handler();
     vTaskDelay(pdMS_TO_TICKS(50));

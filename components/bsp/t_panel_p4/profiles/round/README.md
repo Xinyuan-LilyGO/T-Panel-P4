@@ -76,15 +76,21 @@ An absent device (including a missing SD card) returns an error. Applications
 that need fewer devices, custom settings, or optional-device error handling
 should call the corresponding `initializeXxx()` methods directly, as above.
 
-Pass `false` to `initialize(false)` to skip SD-card initialization while keeping
-the other default peripherals and their rollback behavior. A later call to the
-no-argument `initialize()` can initialize the SD card when it becomes available.
+SD-card initialization is part of the parameterless `initialize()` call. If no
+card is inserted, the SD-card error is recorded and the remaining devices still
+initialize.
+Initialization failures are logged per device; successful devices remain active
+and later devices are still attempted. `initializationResults()` exposes the
+per-device results for a status screen. A later call to the no-argument
+`initialize()` can initialize the SD card when it becomes available.
 
 ```cpp
 #include <bsp/api/board.hpp>
 
 bsp::Board board;
-ESP_ERROR_CHECK(board.initialize()); // All default peripherals; requires an SD card.
+const esp_err_t board_result = board.initialize(); // Includes SD; may return the first device error.
+std::size_t result_count{};
+const auto &results = board.initializationResults(result_count);
 // Camera is ready, but capture is explicitly started by the application.
 ESP_ERROR_CHECK(board.startCameraStreaming());
 ```
@@ -288,8 +294,8 @@ same board BSP.
 
 `sdkconfig.lvgl.defaults` contains the board-recommended LVGL configuration:
 RGB888, the FreeRTOS backend, two software draw units, ESP32-P4 PPA drawing,
-64-byte draw-buffer alignment, style caching, a 16 ms refresh period, and a
-1000 Hz FreeRTOS tick. The root project automatically prepends this profile
+256 KiB L2 cache, 128-byte cache lines and draw-buffer alignment, style caching,
+a 16 ms refresh period, and a 1000 Hz FreeRTOS tick. The root project prepends this profile
 when the selected example declares an `lvgl/lvgl` component dependency.
 
 Keep application-specific options such as enabled widgets, fonts, demos, and
@@ -298,6 +304,13 @@ separate project, add the BSP profile followed by the application defaults to
 the `SDKCONFIG_DEFAULTS` CMake list. Existing generated `sdkconfig` files keep
 their explicit values; use a new build directory or run `fullclean` when first
 adopting the profile.
+
+The board defaults disable `CONFIG_ESP_HOSTED_USE_MEMPOOL`: Hosted allocates
+transport packets on demand to preserve internal DMA RAM. This does not disable
+ESP-Hosted or its SDIO transport. Measure peak memory use under the intended
+network workload. Saved `sdkconfig` selections take precedence over defaults;
+update the cache, alignment, and Hosted pool options explicitly for existing
+build directories, or configure a fresh directory.
 
 ## SD card
 
@@ -359,8 +372,15 @@ ESP_ERROR_CHECK(board.initializeUsbMsc());
 ```
 
 `initializeUsbMsc()` automatically initializes an unmounted raw SD card when
-needed. `deinitializeUsbMsc()` stops TinyUSB, removes the MSC storage, and
-releases that SD card. Calling `deinitializeSdCard()` while USB MSC is active
+needed, using the BSP MSC clock limit (40 MHz by default). A preinitialized raw
+card retains its existing configuration. The BSP profiles select USB DMA and a
+32768-byte MSC FIFO, and the BSP allocates an aligned internal DMA staging buffer
+to preserve multi-sector SD writes. These compile-time FIFO defaults do not
+override values saved in an existing sdkconfig.
+`deinitializeUsbMsc()` stops TinyUSB, removes the MSC storage, and releases the
+staging buffer and any SD card it initialized. A caller-owned raw card is kept.
+See [shared BSP USB MSC notes](../../README.md#usb-msc-与-sd-卡写入优化) for diagnostics
+and the measured optimization procedure. Calling `deinitializeSdCard()` while USB MSC is active
 returns `ESP_ERR_INVALID_STATE` to prevent disconnecting live block storage.
 When TinyUSB MSC is disabled in sdkconfig, `initializeUsbMsc()` returns
 `ESP_ERR_NOT_SUPPORTED` and the MSC implementation is compiled out.

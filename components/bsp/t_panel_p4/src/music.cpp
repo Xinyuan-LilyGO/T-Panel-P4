@@ -53,6 +53,7 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
         std::uint32_t position_ms{};
         MusicProbe probe{};
         bool has_probe{};
+        bool difference_mono{};
     };
 
     struct MusicRuntime
@@ -67,6 +68,7 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
         std::atomic<bool> task_exited{false};
         std::atomic<bool> playing{false};
         std::atomic<bool> paused{false};
+        std::atomic<bool> difference_mono{false};
         std::atomic<bool> output_callback_active{false};
         std::atomic<MusicState> state{MusicState::idle};
         std::atomic<MusicFormat> format{};
@@ -460,6 +462,20 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
             }
             rt->last_output_us.store(esp_timer_get_time());
             ++rt->output_calls;
+            if (rt->difference_mono.load())
+            {
+                // Work in bytes: decoder buffers need not be int16_t-aligned.
+                for (int offset = 0; offset + 3 < data_size; offset += 4)
+                {
+                    std::int16_t left{}, right{};
+                    std::memcpy(&left, data + offset, sizeof(left));
+                    std::memcpy(&right, data + offset + sizeof(left), sizeof(right));
+                    const auto mono = static_cast<std::int16_t>(
+                        (static_cast<std::int32_t>(right) - left) / 2);
+                    std::memcpy(data + offset, &mono, sizeof(mono));
+                    std::memcpy(data + offset + sizeof(mono), &mono, sizeof(mono));
+                }
+            }
             std::uint32_t peak = 0U;
             for (int offset = 0; offset + 1 < data_size; offset += 8)
             {
@@ -631,6 +647,7 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
             rt.path[sizeof(rt.path) - 1U] = '\0';
             portEXIT_CRITICAL(&rt.lock);
             rt.position_ms.store(0U);
+            rt.difference_mono.store(command.difference_mono);
             rt.duration_ms.store(command.has_probe ? command.probe.duration_ms : 0U);
             rt.level_percent.store(0U);
             rt.format.store(command.has_probe ? command.probe.format : MusicFormat{});
@@ -1012,7 +1029,7 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
 
         esp_err_t submit_command(MusicRuntime &rt, CommandType type, const char *path,
                                  std::uint32_t timeout_ms, std::uint32_t position_ms = 0U,
-                                 const MusicProbe *probe = nullptr)
+                                 const MusicProbe *probe = nullptr, bool difference_mono = false)
         {
             if (rt.task == nullptr || rt.commands == nullptr || rt.command_mutex == nullptr)
                 return ESP_ERR_INVALID_STATE;
@@ -1024,6 +1041,7 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
             MusicCommand command{};
             command.type = type;
             command.position_ms = position_ms;
+            command.difference_mono = difference_mono;
             command.sequence = rt.next_sequence.fetch_add(1U) + 1U;
             if (path != nullptr)
             {
@@ -1293,6 +1311,18 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
     {
         if (path == nullptr || !isAudioInitialized())
             return ESP_ERR_INVALID_STATE;
+        if (config.difference_mono)
+        {
+            // The output callback receives the pipeline's converted PCM.
+#if !CONFIG_ESP_AUDIO_SIMPLE_PLAYER_CH_CVT_EN || CONFIG_AUDIO_SIMPLE_PLAYER_CH_CVT_DEST != 2 || \
+    !CONFIG_ESP_AUDIO_SIMPLE_PLAYER_BIT_CVT_EN || CONFIG_AUDIO_SIMPLE_PLAYER_BIT_CVT_DEST_BITS != 16
+            return ESP_ERR_NOT_SUPPORTED;
+#else
+            if (audioConfig().word_length != AudioWordLength::bits16 ||
+                audioConfig().slot_mode != I2S_SLOT_MODE_STEREO)
+                return ESP_ERR_NOT_SUPPORTED;
+#endif
+        }
 
         MusicProbe probe{};
         // Playback always needs one internal probe so the decoder receives the
@@ -1345,7 +1375,8 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
         esp_err_t result = ensure_runtime(rt);
         if (result != ESP_OK)
             return result;
-        return submit_command(*rt, CommandType::play, path, kPlayCommandTimeoutMs, 0U, &probe);
+        return submit_command(*rt, CommandType::play, path, kPlayCommandTimeoutMs, 0U, &probe,
+                              config.difference_mono);
     }
 
     esp_err_t Board::pauseMusic(bool paused)

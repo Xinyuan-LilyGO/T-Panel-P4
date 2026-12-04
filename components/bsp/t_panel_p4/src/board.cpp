@@ -370,6 +370,8 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
 
     esp_err_t Board::initializePower()
     {
+        if (isPowerInitialized())
+            return ESP_OK;
         return initializePower(PowerConfig{});
     }
 
@@ -389,71 +391,122 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
 #endif
     }
 
-    esp_err_t Board::initialize()
+#if !T_PANEL_P4_BSP_IS_RECT
+    Esp32c5Slave *Board::esp32c5() noexcept
     {
-        return initialize(true);
+        return &esp32c5_;
     }
 
-    esp_err_t Board::initialize(bool initialize_sd_card)
+    const Esp32c5Slave *Board::esp32c5() const noexcept
     {
-        if (isInitialized())
-            return ESP_OK;
+        return &esp32c5_;
+    }
 
-        ESP_RETURN_ON_ERROR(initializePower(), kTag, "initialize board power failed");
+    Esp32c5Config &Board::esp32c5Config() noexcept
+    {
+        return esp32c5_config_;
+    }
+
+    esp_err_t Board::initializeEsp32c5()
+    {
+        return initializeEsp32c5(esp32c5_config_);
+    }
+
+    esp_err_t Board::initializeEsp32c5(const Esp32c5Config &config)
+    {
+        if (esp32c5_.isInitialized())
+            return ESP_OK;
+        esp32c5_config_ = config;
+        return esp32c5_.initialize(esp32c5_config_);
+    }
+
+    esp_err_t Board::deinitializeEsp32c5()
+    {
+        if (!esp32c5_.isInitialized())
+            return ESP_OK;
+        return esp32c5_.deinitialize();
+    }
+
+    bool Board::isEsp32c5Initialized() const noexcept
+    {
+        return esp32c5_.isInitialized();
+    }
+#endif
+
+    esp_err_t Board::initialize()
+    {
+        initialization_result_count_ = 0;
+        esp_err_t first_error = ESP_OK;
+        const auto record_result = [&](const char *name, esp_err_t error) {
+            if (initialization_result_count_ < initialization_results_.size())
+            {
+                initialization_results_[initialization_result_count_++] = {name, error};
+            }
+            if (error == ESP_OK)
+                return;
+            if (first_error == ESP_OK)
+                first_error = error;
+            ESP_LOGE(kTag, "%s initialization failed: %s", name, esp_err_to_name(error));
+        };
+
+        // Power is a prerequisite for most peripherals, but a failed power setup
+        // must not prevent the remaining devices from reporting their own errors.
+        record_result("Power", isPowerInitialized() ? ESP_OK : initializePower());
+
         struct Step
         {
             const char *name;
             bool ready;
             esp_err_t (Board::*initialize)();
-            esp_err_t (Board::*deinitialize)();
         };
         const Step steps[]{
-            {"Display", isDisplayInitialized(), &Board::initializeDisplay, &Board::deinitializeDisplay},
-            {"Touch", isTouchInitialized(), &Board::initializeTouch, &Board::deinitializeTouch},
-            {"Audio", isAudioInitialized(), &Board::initializeAudio, &Board::deinitializeAudio},
-            {"Camera", isCameraInitialized(), &Board::initializeCamera, &Board::deinitializeCamera},
+            {"Display", isDisplayInitialized(), &Board::initializeDisplay},
+            {"Touch", isTouchInitialized(), &Board::initializeTouch},
+            {"SdCard", isSdCardInitialized(), &Board::initializeSdCard},
+            {"Audio", isAudioInitialized(), &Board::initializeAudio},
+            {"Camera", isCameraInitialized(), &Board::initializeCamera},
 #if !T_PANEL_P4_BSP_IS_RECT
-            {"Lora", isLoraInitialized(), &Board::initializeLora, &Board::deinitializeLora},
+            {"Lora", isLoraInitialized(), &Board::initializeLora},
+            {"ESP32-C5", isEsp32c5Initialized(), &Board::initializeEsp32c5},
 #else
-            {"QMI8658C", isQmi8658cInitialized(), &Board::initializeQmi8658c, &Board::deinitializeQmi8658c},
-            {"QMC6309", isQmc6309Initialized(), &Board::initializeQmc6309, &Board::deinitializeQmc6309},
-            {"Motor", isMotorInitialized(), &Board::initializeMotor, &Board::deinitializeMotor},
+            {"QMI8658C", isQmi8658cInitialized(), &Board::initializeQmi8658c},
+            {"QMC6309", isQmc6309Initialized(), &Board::initializeQmc6309},
+            {"Motor", isMotorInitialized(), &Board::initializeMotor},
 #endif
-            {"SdCard", isSdCardInitialized(), &Board::initializeSdCard, &Board::deinitializeSdCard},
         };
-        const std::size_t step_count = initialize_sd_card
-                                           ? sizeof(steps) / sizeof(steps[0])
-                                           : sizeof(steps) / sizeof(steps[0]) - 1U;
+        const std::size_t step_count = sizeof(steps) / sizeof(steps[0]);
         for (std::size_t index = 0; index < step_count; ++index)
         {
             if (steps[index].ready)
-                continue;
-            const esp_err_t error = (this->*steps[index].initialize)();
-            if (error == ESP_OK)
-                continue;
-            ESP_LOGE(kTag, "%s initialization failed: %s", steps[index].name,
-                     esp_err_to_name(error));
-            // Include the failing step in case it has resources left to release.
-            // Devices that were already ready before this call are never touched.
-            for (std::size_t rollback = index + 1; rollback > 0; --rollback)
             {
-                const Step &step = steps[rollback - 1];
-                if (step.ready)
-                    continue;
-                const esp_err_t cleanup = (this->*step.deinitialize)();
-                if (cleanup != ESP_OK)
-                    ESP_LOGE(kTag, "rollback %s failed: %s", step.name, esp_err_to_name(cleanup));
+                record_result(steps[index].name, ESP_OK);
+                continue;
             }
-            return error;
+            const esp_err_t error = (this->*steps[index].initialize)();
+            record_result(steps[index].name, error);
         }
-        ESP_LOGI(kTag, "All board peripherals initialized");
-        return ESP_OK;
+
+        if (first_error == ESP_OK)
+            ESP_LOGI(kTag, "All board peripherals initialized");
+        else
+            ESP_LOGW(kTag, "Board initialization completed with errors; continuing with available devices");
+        return first_error;
+    }
+
+    const std::array<InitializationResult, 12> &Board::initializationResults(
+        std::size_t &count) const noexcept
+    {
+        count = initialization_result_count_;
+        return initialization_results_;
     }
 
     esp_err_t Board::deinitialize()
     {
         ESP_RETURN_ON_ERROR(deinitializeUsbMsc(), kTag, "deinitialize USB MSC failed");
         ESP_RETURN_ON_ERROR(deinitializeSdCard(), kTag, "deinitialize SD card failed");
+#if !T_PANEL_P4_BSP_IS_RECT
+        ESP_RETURN_ON_ERROR(deinitializeEsp32c5(), kTag, "deinitialize ESP32-C5 failed");
+#endif
         ESP_RETURN_ON_ERROR(deinitializeCamera(), kTag, "deinitialize camera failed");
         ESP_RETURN_ON_ERROR(deinitializeDisplay(), kTag, "deinitialize display failed");
         ESP_RETURN_ON_ERROR(deinitializeTouch(), kTag, "deinitialize touch failed");
@@ -664,6 +717,7 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
                isAudioInitialized() && isCameraInitialized() &&
 #if !T_PANEL_P4_BSP_IS_RECT
                isLoraInitialized() &&
+               isEsp32c5Initialized() &&
 #else
                isSensorsInitialized() && isMotorInitialized() &&
 #endif
@@ -799,6 +853,7 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
         result.spi_bus = spiBus();
         result.xl9555 = ioExpander();
         result.lr2021 = loraRadio();
+        result.esp32c5 = esp32c5();
 #endif
         result.es8389 = isAudioInitialized() ? &es8389_ : nullptr;
         result.audio_codec = audioCodec();

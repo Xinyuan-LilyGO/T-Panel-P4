@@ -4,6 +4,7 @@
 
 #include <esp_attr.h>
 #include <esp_check.h>
+#include <esp_heap_caps.h>
 #include <esp_lcd_mipi_dsi.h>
 #include <esp_lcd_panel_ops.h>
 #include <esp_log.h>
@@ -11,7 +12,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
-#include <hal/config.h>
+#include <sdkconfig.h>
 #include <lvgl.h>
 #include <demos/lv_demos.h>
 
@@ -27,6 +28,10 @@ namespace
     static_assert(LV_USE_OS == LV_OS_FREERTOS, "LVGL FreeRTOS backend is required");
     static_assert(LV_DRAW_SW_DRAW_UNIT_CNT == 2, "Two software draw units are required");
     static_assert(LV_OBJ_STYLE_CACHE == 1, "LVGL object style cache is required");
+    static_assert(LV_COLOR_DEPTH == 24, "This benchmark requires RGB888 native RGB assets");
+    static_assert(
+        LV_DRAW_BUF_ALIGN % CONFIG_CACHE_L2_CACHE_LINE_SIZE == 0,
+        "LVGL draw buffers must be aligned to the L2 cache line size");
     // static_assert(LV_USE_PPA == 1, "ESP32-P4 PPA drawing is required");
     // static_assert(LV_USE_PPA_IMG == 1, "ESP32-P4 PPA image drawing is required");
     static_assert(LV_DEMO_BENCHMARK_ALIGNED_FONTS == 1, "LVGL benchmark aligned fonts are required");
@@ -38,18 +43,15 @@ namespace
     constexpr char kTag[] = "lvgl_fps_test";
     constexpr int kDisplayWidth = Board::displayWidth;
     constexpr int kDisplayHeight = Board::displayHeight;
-#if HAL_CONFIG(CHIP_SUPPORT_MIN_REV) < 300
-    // The pre-v3 DSI bridge shares its input/output RGB format selector.
-    // Match the 24-bit panel output; RGB565 -> RGB888 is not supported.
+    // Keep the benchmark in RGB888 on every board and chip revision.
     constexpr lcd_color_format_t kFrameBufferFormat = LCD_COLOR_FMT_RGB888;
     constexpr lv_color_format_t kLvglColorFormat = LV_COLOR_FORMAT_RGB888;
     constexpr std::size_t kBytesPerPixel = 3;
     constexpr char kColorFormatName[] = "RGB888";
+#ifdef CONFIG_ESP_HOSTED_USE_MEMPOOL
+    constexpr int kHostedMempoolEnabled = 1;
 #else
-    constexpr lcd_color_format_t kFrameBufferFormat = LCD_COLOR_FMT_RGB565;
-    constexpr lv_color_format_t kLvglColorFormat = LV_COLOR_FORMAT_RGB565;
-    constexpr std::size_t kBytesPerPixel = 2;
-    constexpr char kColorFormatName[] = "RGB565";
+    constexpr int kHostedMempoolEnabled = 0;
 #endif
     constexpr std::uint32_t kTouchTimeoutMs = 5;
     constexpr std::uint32_t kMinimumLoopDelayMs = 1;
@@ -66,6 +68,19 @@ namespace
     };
 
     Application application;
+
+    void logInternalMemory(const char *phase)
+    {
+        constexpr std::uint32_t dma_caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA;
+        ESP_LOGI(
+            kTag,
+            "Memory (%s): internal free=%u bytes, internal DMA free=%u bytes, largest DMA block=%u bytes, Hosted mempool=%d",
+            phase,
+            static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+            static_cast<unsigned>(heap_caps_get_free_size(dma_caps)),
+            static_cast<unsigned>(heap_caps_get_largest_free_block(dma_caps)),
+            kHostedMempoolEnabled);
+    }
 
     std::uint32_t lvglTickMilliseconds()
     {
@@ -189,6 +204,19 @@ namespace
 
         ESP_LOGI(
             kTag,
+            "Benchmark configuration: framebuffer=%s, native RGB assets=%d-bit, layer buffer=%d bytes, L2=%d KiB, cache line=%d bytes, draw buffer alignment=%d bytes, PPA=%d, SW draw units=%d, refresh=%d ms, Hosted mempool=%d",
+            kColorFormatName,
+            LV_COLOR_DEPTH,
+            LV_DRAW_LAYER_SIMPLE_BUF_SIZE,
+            static_cast<int>(CONFIG_CACHE_L2_CACHE_SIZE / 1024),
+            CONFIG_CACHE_L2_CACHE_LINE_SIZE,
+            LV_DRAW_BUF_ALIGN,
+            LV_USE_PPA,
+            LV_DRAW_SW_DRAW_UNIT_CNT,
+            LV_DEF_REFR_PERIOD,
+            kHostedMempoolEnabled);
+        ESP_LOGI(
+            kTag,
             "Benchmark result: scene, CPU, FPS, total, render, flush (ms)");
         for (std::size_t index = 0;
              summary->scenes[index].create_cb != nullptr;
@@ -271,6 +299,13 @@ namespace
             kTag,
             "DPI double framebuffers are not available");
 
+        ESP_RETURN_ON_FALSE(
+            reinterpret_cast<std::uintptr_t>(first_frame_buffer) % LV_DRAW_BUF_ALIGN == 0 &&
+                reinterpret_cast<std::uintptr_t>(second_frame_buffer) % LV_DRAW_BUF_ALIGN == 0,
+            ESP_ERR_INVALID_STATE,
+            kTag,
+            "DPI framebuffers do not satisfy LVGL draw buffer alignment");
+
         constexpr std::size_t frame_buffer_size = kDisplayWidth * kDisplayHeight * kBytesPerPixel;
         lv_display_set_buffers(
             display,
@@ -291,16 +326,16 @@ namespace
             kTag,
             "Register display refresh callback failed");
 
-        lv_indev_t *input_device = lv_indev_create();
-        ESP_RETURN_ON_FALSE(
-            input_device != nullptr,
-            ESP_ERR_NO_MEM,
-            kTag,
-            "Create LVGL touch input failed");
-        lv_indev_set_type(input_device, LV_INDEV_TYPE_POINTER);
-        lv_indev_set_display(input_device, display);
-        lv_indev_set_user_data(input_device, &app);
-        lv_indev_set_read_cb(input_device, readTouch);
+        // lv_indev_t *input_device = lv_indev_create();
+        // ESP_RETURN_ON_FALSE(
+        //     input_device != nullptr,
+        //     ESP_ERR_NO_MEM,
+        //     kTag,
+        //     "Create LVGL touch input failed");
+        // lv_indev_set_type(input_device, LV_INDEV_TYPE_POINTER);
+        // lv_indev_set_display(input_device, display);
+        // lv_indev_set_user_data(input_device, &app);
+        // lv_indev_set_read_cb(input_device, readTouch);
 
         lv_demo_benchmark_set_end_cb(logBenchmarkSummary);
         lv_demo_benchmark();
@@ -310,27 +345,32 @@ namespace
 
 extern "C" void app_main(void)
 {
+    logInternalMemory("app_main after DMA reserve");
     DisplayConfig display_config{};
     display_config.frame_buffer_count = 2;
     display_config.in_color_format = kFrameBufferFormat;
+    display_config.bits_per_pixel = 24;
     ESP_ERROR_CHECK(application.board.initializeDisplay(display_config));
-    ESP_ERROR_CHECK(application.board.initializeTouch());
-    application.touch = application.board.touchController();
-    ESP_ERROR_CHECK(
-        application.touch != nullptr ? ESP_OK : ESP_ERR_INVALID_STATE);
+    // ESP_ERROR_CHECK(application.board.initializeTouch());
+    // application.touch = application.board.touchController();
+    // ESP_ERROR_CHECK(
+    //     application.touch != nullptr ? ESP_OK : ESP_ERR_INVALID_STATE);
     ESP_ERROR_CHECK(initializeLvgl(application));
     ESP_ERROR_CHECK(application.board.setBacklightBrightness(100));
+    logInternalMemory("benchmark initialized");
 
     ESP_LOGI(
         kTag,
-        "LVGL %d.%d.%d benchmark at %dx%d, %s, touch, direct double buffer, PPA=%d, 2 SW draw units",
+        "LVGL %d.%d.%d benchmark at %dx%d, framebuffer=%s, native RGB assets=%d-bit, direct double buffer, PPA=%d, 2 SW draw units, layer buffer=%d bytes",
         LVGL_VERSION_MAJOR,
         LVGL_VERSION_MINOR,
         LVGL_VERSION_PATCH,
         kDisplayWidth,
         kDisplayHeight,
         kColorFormatName,
-        LV_USE_PPA);
+        LV_COLOR_DEPTH,
+        LV_USE_PPA,
+        LV_DRAW_LAYER_SIMPLE_BUF_SIZE);
 
     while (true)
     {

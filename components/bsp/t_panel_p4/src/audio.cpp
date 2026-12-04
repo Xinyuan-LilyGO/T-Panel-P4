@@ -345,14 +345,10 @@ namespace
 
     esp_err_t validateConfig(const bsp::T_PANEL_P4_BSP_NAMESPACE::AudioConfig &config, i2s_data_bit_width_t &width) noexcept
     {
-        if (config.codec != bsp::T_PANEL_P4_BSP_NAMESPACE::AudioCodecChip::es8389 ||
-            config.sample_rate_hz == 0U || config.dma_descriptor_count <= 0 ||
-            config.dma_frames_per_descriptor <= 0 || !std::isfinite(config.output_volume_db) ||
-            !std::isfinite(gainDb(config.microphone_gain)) ||
-            config.output_volume_db < kEs8389MinVolumeDb ||
-            config.output_volume_db > kEs8389MaxVolumeDb || !validMclk(config.mclk_multiple) ||
-            !validSlots(config.slot_mode, config.slot_mask) ||
-            !toI2sWidth(config.word_length, width))
+        if (config.codec != bsp::T_PANEL_P4_BSP_NAMESPACE::AudioCodecChip::es8389 || config.sample_rate_hz == 0U || config.dma_descriptor_count <= 0 ||
+            config.dma_frames_per_descriptor <= 0 || !std::isfinite(config.output_volume_db) || !std::isfinite(gainDb(config.microphone_gain)) ||
+            config.output_volume_db < kEs8389MinVolumeDb || config.output_volume_db > kEs8389MaxVolumeDb || !validMclk(config.mclk_multiple) ||
+            !validSlots(config.slot_mode, config.slot_mask) || !toI2sWidth(config.word_length, width))
             return ESP_ERR_INVALID_ARG;
         if (config.enable_aec_reference)
         {
@@ -461,8 +457,6 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
         if (error != ESP_OK)
             return error;
 
-        ESP_RETURN_ON_ERROR(initializePower(), kTag, "initialize device power failed");
-
         // A prior partial cleanup must not leak channels into a new attempt.
         ESP_RETURN_ON_ERROR(deinitializeAudio(), kTag, "clean up previous audio state failed");
         const auto fail = [this](esp_err_t cause)
@@ -556,7 +550,7 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
         if (error != ESP_OK)
             return fail(error);
         audio_tx_enabled_ = true;
-        vTaskDelay(timeoutTicks(10));
+        vTaskDelay(timeoutTicks(100));
         ESP_LOGI(kTag, "I2S TX started before ES8389 register initialization: MCLK GPIO%d, %lu Hz",
                  static_cast<int>(pins::i2sMasterClock),
                  static_cast<unsigned long>(config.sample_rate_hz) *
@@ -675,7 +669,7 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
                 // esp_codec_dev_open() drops data-interface errors. Check the
                 // duplex clock/slot reconfiguration before opening the ADC.
                 error = audio_data_if_->set_fmt(audio_data_if_, ESP_CODEC_DEV_TYPE_IN,
-                                               &input_sample);
+                                                &input_sample);
                 if (error != ESP_OK)
                     return fail(error);
             }
@@ -744,10 +738,10 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
             if (config.enable_aec_reference)
             {
                 error = input_if->set_mic_channel_gain(input_if, 0x03,
-                                                      gainDb(config.microphone_gain));
+                                                       gainDb(config.microphone_gain));
                 if (error == ESP_OK)
                     error = input_if->set_mic_channel_gain(input_if, 0x04,
-                                                          gainDb(config.aec_reference_gain));
+                                                           gainDb(config.aec_reference_gain));
             }
             else
                 error = input_if->set_mic_gain(input_if, gainDb(config.microphone_gain));

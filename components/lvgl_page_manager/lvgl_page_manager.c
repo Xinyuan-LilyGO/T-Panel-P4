@@ -291,6 +291,38 @@ static void platform_delay_ms(uint32_t ms)
     vTaskDelay(ticks > 0 ? ticks : 1);
 }
 
+#elif defined(LV_PM_EXTERNAL_LOOP)
+/* Single-threaded host port. The caller owns display/input and pumps ui_process. */
+static ui_msg_t host_messages[UI_QUEUE_SIZE];
+static unsigned host_head, host_count;
+static rt_err_t platform_display_init(void) { return RT_EOK; }
+static ui_queue_t platform_queue_create(void) { return host_messages; }
+static rt_err_t platform_queue_send(ui_queue_t queue, ui_msg_t msg)
+{
+    (void)queue;
+    if (host_count == UI_QUEUE_SIZE) return -RT_ERROR;
+    host_messages[(host_head + host_count++) % UI_QUEUE_SIZE] = msg;
+    return RT_EOK;
+}
+static rt_err_t platform_queue_recv(ui_queue_t queue, ui_msg_t *msg)
+{
+    (void)queue;
+    if (host_count == 0) return -RT_ERROR;
+    *msg = host_messages[host_head];
+    host_head = (host_head + 1) % UI_QUEUE_SIZE;
+    --host_count;
+    return RT_EOK;
+}
+static ui_mutex_t platform_mutex_create(const char *name) { return (void *)name; }
+static void platform_mutex_lock(ui_mutex_t mutex) { (void)mutex; }
+static void platform_mutex_unlock(ui_mutex_t mutex) { (void)mutex; }
+static ui_thread_t platform_thread_create(void (*entry)(void *), void *parameter)
+{ (void)entry; (void)parameter; return RT_NULL; }
+static void platform_thread_start(ui_thread_t thread) { (void)thread; }
+static bool platform_is_current_thread(ui_thread_t thread) { (void)thread; return true; }
+static ui_tick_t platform_tick_get(void) { return lv_tick_get(); }
+static uint32_t platform_tick_to_ms(ui_tick_t tick) { return tick; }
+static void platform_delay_ms(uint32_t ms) { (void)ms; }
 #else
 static rt_err_t platform_display_init(void) { return RT_EOK; }
 static ui_queue_t platform_queue_create(void) { return RT_NULL; }
@@ -425,6 +457,7 @@ rt_err_t ui_init(void)
     menu_app_ui_init();
     ui_unlock();
 
+#if !defined(LV_PM_EXTERNAL_LOOP)
     lvgl_task = platform_thread_create(lvgl_task_entry, RT_NULL);
     if (lvgl_task == RT_NULL)
     {
@@ -432,8 +465,17 @@ rt_err_t ui_init(void)
     }
 
     platform_thread_start(lvgl_task);
+#endif
     return RT_EOK;
 }
+
+#if defined(LV_PM_EXTERNAL_LOOP)
+uint32_t ui_process(void)
+{
+    process_ui_messages();
+    return UI_LVGL_HANDLER();
+}
+#endif
 
 static void lvgl_task_entry(void *parameter)
 {
