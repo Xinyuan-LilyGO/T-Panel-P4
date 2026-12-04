@@ -20,7 +20,7 @@
 #include <app/services/service_context.hpp>
 #include <bsp/api/board.hpp>
 
-#define MUSIC_DIRECTORY "/sdcard/music"
+#define MUSIC_DIRECTORY FACTORY_UI_STORAGE_ROOT "/music"
 #define MUSIC_SCREEN_WIDTH 720
 #define MUSIC_SIDE_MARGIN 28
 #define MUSIC_MAX_TRACKS 32
@@ -31,30 +31,35 @@
 #define MUSIC_MAX_LYRICS_LINES 32
 
 #define MUSIC_COVER_X 28
-#define MUSIC_COVER_Y 90
-#define MUSIC_COVER_SIZE 200
+#define MUSIC_COVER_Y PAGE_UI_CONTENT_Y
+#define MUSIC_COVER_SIZE 176
 #define MUSIC_SPECTRUM_X MUSIC_COVER_X
-#define MUSIC_SPECTRUM_Y 330
+#define MUSIC_SPECTRUM_Y 362
 #define MUSIC_SPECTRUM_WIDTH 200
-#define MUSIC_SPECTRUM_HEIGHT 150
+#define MUSIC_SPECTRUM_HEIGHT 118
 #define MUSIC_SPECTRUM_BARS 16
 #define MUSIC_SPECTRUM_SAMPLES 64
 #define MUSIC_INFO_X 270
-#define MUSIC_INFO_Y 68
+#define MUSIC_INFO_Y PAGE_UI_CONTENT_Y
 #define MUSIC_INFO_WIDTH (MUSIC_SCREEN_WIDTH - MUSIC_SIDE_MARGIN - MUSIC_INFO_X)
-#define MUSIC_LYRICS_Y 142
+#define MUSIC_LYRICS_Y 200
 #define MUSIC_PROGRESS_Y 358
 #define MUSIC_CONTROLS_Y 400
 #define MUSIC_VOLUME_Y 524
 #define MUSIC_VOLUME_HEIGHT 15
-#define MUSIC_CASSETTE_Y 574
+#define MUSIC_CASSETTE_Y (720 - PAGE_UI_BOTTOM_MARGIN - MUSIC_CASSETTE_HEIGHT)
 #define MUSIC_CASSETTE_HEIGHT 116
 #define MUSIC_CASSETTE_WIDTH (MUSIC_SCREEN_WIDTH - MUSIC_SIDE_MARGIN * 2)
 #define MUSIC_CASSETTE_HUB_SIZE 32
+#define MUSIC_CASSETTE_REEL_RADIUS 44
+#define MUSIC_CASSETTE_REEL_INSET 96
+#define MUSIC_CASSETTE_PACK_MIN_RADIUS 22
+#define MUSIC_CASSETTE_PACK_MAX_RADIUS 39
 #define MUSIC_LIST_X 270
-#define MUSIC_LIST_Y 54
+#define MUSIC_LIST_Y PAGE_UI_CONTENT_Y
 #define MUSIC_LIST_WIDTH (MUSIC_SCREEN_WIDTH - MUSIC_SIDE_MARGIN - MUSIC_LIST_X)
-#define MUSIC_LIST_HEIGHT 612
+#define MUSIC_LIST_HEIGHT (720 - PAGE_UI_BOTTOM_MARGIN - MUSIC_LIST_Y)
+#define MUSIC_LIST_ANIM_DURATION_MS 320
 
 typedef enum
 {
@@ -113,6 +118,8 @@ typedef struct
     lv_obj_t *playlist_list;
     lv_obj_t *playlist_spacer;
     lv_obj_t *playlist_rows[MUSIC_PLAYLIST_ROW_CACHE];
+    bool playlist_visible;
+    int32_t playlist_animation_value;
     lv_obj_t *order_label;
     lv_obj_t *audio_params_primary;
     lv_obj_t *audio_params_secondary;
@@ -221,9 +228,11 @@ static void music_spectrum_create(lv_obj_t *parent)
 
     for (size_t index = 0U; index < MUSIC_SPECTRUM_BARS; ++index)
     {
-        const uint32_t ratio = index * 255U / (MUSIC_SPECTRUM_BARS - 1U);
-        const uint32_t start = CYBER_CYAN;
-        const uint32_t end = CYBER_YELLOW_GREEN;
+        // Blend across magenta, purple and yellow-green along the spectrum.
+        const uint32_t position = index * 510U / (MUSIC_SPECTRUM_BARS - 1U);
+        const uint32_t ratio = position <= 255U ? position : position - 255U;
+        const uint32_t start = position <= 255U ? CYBER_MAGENTA : CYBER_PURPEL;
+        const uint32_t end = position <= 255U ? CYBER_PURPEL : CYBER_YELLOW_GREEN;
         const uint32_t red = (((start >> 16U) * (255U - ratio)) + ((end >> 16U) * ratio)) / 255U;
         const uint32_t green = ((((start >> 8U) & 0xffU) * (255U - ratio)) + (((end >> 8U) & 0xffU) * ratio)) / 255U;
         const uint32_t blue = (((start & 0xffU) * (255U - ratio)) + ((end & 0xffU) * ratio)) / 255U;
@@ -297,7 +306,7 @@ static void music_cassette_pack(lv_layer_t *layer, int32_t cx, int32_t cy, size_
         music_cassette_ring(layer, cx, cy, ring, 1, 0x285050);
     music_cassette_ring(layer, cx, cy, radius, 1, CYBER_MUTED);
     music_cassette_disc(layer, cx, cy, 15, CYBER_PANEL);
-    music_cassette_ring(layer, cx, cy, 15, 1, CYBER_CYAN);
+    music_cassette_ring(layer, cx, cy, 15, 1, CYBER_YELLOW_GREEN);
 }
 
 static void music_cassette_hub_draw_cb(lv_event_t *event)
@@ -320,7 +329,7 @@ static void music_cassette_hub_draw_cb(lv_event_t *event)
         music_cassette_line(layer,
                             cx + (int32_t)lroundf(7.0F * c), cy + (int32_t)lroundf(7.0F * s),
                             cx + (int32_t)lroundf(12.0F * c), cy + (int32_t)lroundf(12.0F * s),
-                            CYBER_CYAN, 3);
+                            CYBER_YELLOW_GREEN, 3);
     }
     const bool playing = s_music_ui.cassette_state_valid &&
                          s_music_ui.cassette_state == MUSIC_AUDIO_STATE_PLAYING;
@@ -339,23 +348,13 @@ static void music_cassette_draw_cb(lv_event_t *event)
                          s_music_ui.cassette_state == MUSIC_AUDIO_STATE_PLAYING;
     const uint32_t accent = playing ? CYBER_YELLOW_GREEN : CYBER_MUTED;
 
-    // Open corner brackets keep the transport quieter than the main controls.
-    for (int side = 0; side < 2; ++side)
-    {
-        const int32_t edge = x + (side == 0 ? 0 : width - 1);
-        const int32_t inset = side == 0 ? 18 : -18;
-        music_cassette_line(layer, edge, y + 18, edge, y + 1, CYBER_GRID);
-        music_cassette_line(layer, edge, y + 1, edge + inset, y + 1, CYBER_CYAN);
-        music_cassette_line(layer, edge, y + 96, edge, y + 114, CYBER_GRID);
-        music_cassette_line(layer, edge, y + 114, edge + inset, y + 114, CYBER_CYAN);
-    }
-
-    const int32_t centers[2] = {x + 132, x + width - 132};
+    const int32_t centers[2] = {x + MUSIC_CASSETTE_REEL_INSET,
+                                x + width - MUSIC_CASSETTE_REEL_INSET};
     const int32_t cy = y + 49;
     const int32_t left_r = s_music_ui.cassette_radius[0];
     const int32_t right_r = s_music_ui.cassette_radius[1];
     for (size_t reel = 0U; reel < 2U; ++reel)
-        music_cassette_disc(layer, centers[reel], cy, 35, CYBER_BG);
+        music_cassette_disc(layer, centers[reel], cy, MUSIC_CASSETTE_REEL_RADIUS, CYBER_BG);
     // The tape runs over two lower guides and the central playback head.
     music_cassette_line(layer, centers[0], cy - left_r, x + 216, y + 16, CYBER_GRID);
     music_cassette_line(layer, x + 216, y + 16, x + width - 216, y + 16, CYBER_GRID);
@@ -364,19 +363,20 @@ static void music_cassette_draw_cb(lv_event_t *event)
     {
         // Join the pack tangentially so a changing radius never detaches the tape.
         const float radius = (float)s_music_ui.cassette_radius[reel];
-        const float distance_sq = 65.0F * 65.0F + 39.0F * 39.0F;
+        const float guide_dx = 197.0F - MUSIC_CASSETTE_REEL_INSET;
+        const float distance_sq = guide_dx * guide_dx + 39.0F * 39.0F;
         const float tangent = radius * sqrtf(distance_sq - radius * radius) / distance_sq;
-        const float tx = radius * radius * 65.0F / distance_sq - tangent * 39.0F;
-        const float ty = radius * radius * 39.0F / distance_sq + tangent * 65.0F;
+        const float tx = radius * radius * guide_dx / distance_sq - tangent * 39.0F;
+        const float ty = radius * radius * 39.0F / distance_sq + tangent * guide_dx;
         music_cassette_line(layer, centers[reel] + (int32_t)(reel == 0U ? tx : -tx),
                             cy + (int32_t)ty, x + (reel == 0U ? 197 : width - 197),
                             y + 88, CYBER_MUTED);
     }
     music_cassette_line(layer, x + 197, y + 88, x + width - 197, y + 88, CYBER_MUTED);
     music_cassette_disc(layer, x + 197, y + 85, 5, CYBER_PANEL);
-    music_cassette_ring(layer, x + 197, y + 85, 5, 1, CYBER_CYAN);
+    music_cassette_ring(layer, x + 197, y + 85, 5, 1, CYBER_YELLOW_GREEN);
     music_cassette_disc(layer, x + width - 197, y + 85, 5, CYBER_PANEL);
-    music_cassette_ring(layer, x + width - 197, y + 85, 5, 1, CYBER_CYAN);
+    music_cassette_ring(layer, x + width - 197, y + 85, 5, 1, CYBER_YELLOW_GREEN);
     music_cassette_line(layer, x + width / 2 - 20, y + 85,
                         x + width / 2 + 20, y + 85, accent, 3);
     music_cassette_line(layer, x + width / 2 - 20, y + 92,
@@ -385,9 +385,9 @@ static void music_cassette_draw_cb(lv_event_t *event)
     for (size_t reel = 0U; reel < 2U; ++reel)
     {
         const int32_t cx = centers[reel];
-        music_cassette_ring(layer, cx, cy, 35, 1, CYBER_GRID);
-        music_cassette_ring(layer, cx, cy, 35, 1, CYBER_CYAN, 208, 292);
-        music_cassette_ring(layer, cx, cy, 35, 1, accent, 28, 78);
+        music_cassette_ring(layer, cx, cy, MUSIC_CASSETTE_REEL_RADIUS, 1, CYBER_GRID);
+        music_cassette_ring(layer, cx, cy, MUSIC_CASSETTE_REEL_RADIUS, 1, CYBER_YELLOW_GREEN, 208, 292);
+        music_cassette_ring(layer, cx, cy, MUSIC_CASSETTE_REEL_RADIUS, 1, accent, 28, 78);
         music_cassette_pack(layer, cx, cy, reel);
         // Small fixed registration marks reinforce the mechanical silhouette.
         music_cassette_line(layer, cx - 17, y + 100, cx + 17, y + 100, CYBER_GRID);
@@ -412,7 +412,8 @@ static void music_cassette_create(lv_obj_t *parent)
         lv_obj_t *hub = lv_obj_create(s_music_ui.cassette);
         lv_obj_remove_style_all(hub);
         lv_obj_set_size(hub, MUSIC_CASSETTE_HUB_SIZE, MUSIC_CASSETTE_HUB_SIZE);
-        const int32_t cx = reel == 0U ? 132 : MUSIC_CASSETTE_WIDTH - 132;
+        const int32_t cx = reel == 0U ? MUSIC_CASSETTE_REEL_INSET
+                                      : MUSIC_CASSETTE_WIDTH - MUSIC_CASSETTE_REEL_INSET;
         lv_obj_set_pos(hub, cx - MUSIC_CASSETTE_HUB_SIZE / 2,
                        49 - MUSIC_CASSETTE_HUB_SIZE / 2);
         lv_obj_set_style_bg_color(hub, lv_color_hex(CYBER_BG), 0);
@@ -437,8 +438,8 @@ static void music_cassette_create(lv_obj_t *parent)
     music_gesture_passthrough(s_music_ui.cassette_counter);
     s_music_ui.cassette_angle[0] = 0.0F;
     s_music_ui.cassette_angle[1] = 0.0F;
-    s_music_ui.cassette_radius[0] = 30U;
-    s_music_ui.cassette_radius[1] = 17U;
+    s_music_ui.cassette_radius[0] = MUSIC_CASSETTE_PACK_MAX_RADIUS;
+    s_music_ui.cassette_radius[1] = MUSIC_CASSETTE_PACK_MIN_RADIUS;
     s_music_ui.cassette_last_tick = lv_tick_get();
     s_music_ui.cassette_state_valid = false;
 }
@@ -495,7 +496,9 @@ static void music_cassette_update(music_audio_state_t state, bool active)
     {
         // Tape area transfers between reels; unknown duration keeps a full supply reel.
         const float fill = reel == 0U ? 1.0F - progress : progress;
-        const uint16_t radius = (uint16_t)sqrtf(17.0F * 17.0F + fill * (900.0F - 289.0F));
+        constexpr float min_area = MUSIC_CASSETTE_PACK_MIN_RADIUS * MUSIC_CASSETTE_PACK_MIN_RADIUS;
+        constexpr float max_area = MUSIC_CASSETTE_PACK_MAX_RADIUS * MUSIC_CASSETTE_PACK_MAX_RADIUS;
+        const uint16_t radius = (uint16_t)sqrtf(min_area + fill * (max_area - min_area));
         if (s_music_ui.cassette_radius[reel] != radius)
         {
             s_music_ui.cassette_radius[reel] = radius;
@@ -607,7 +610,7 @@ static void music_scan_directory(void)
     while ((entry = readdir(directory)) != NULL &&
            s_music_ui.track_count < MUSIC_MAX_TRACKS)
     {
-        if (entry->d_type == DT_DIR || entry->d_name[0] == '.')
+        if (entry->d_name[0] == '.' || page_ui_entry_is_directory(MUSIC_DIRECTORY, entry->d_name))
             continue;
         const char *extension = strrchr(entry->d_name, '.');
         if (extension == NULL || strcasecmp(extension, ".mp3") != 0)
@@ -1368,22 +1371,50 @@ static void music_volume_changed_cb(lv_event_t *event)
     }
 }
 
-static void music_playlist_set_visible(bool visible)
+static void music_playlist_animation_cb(void *object, int32_t value)
 {
-    if (s_music_ui.playlist == NULL)
-        return;
-    if (visible)
-        lv_obj_remove_flag(s_music_ui.playlist, LV_OBJ_FLAG_HIDDEN);
-    else
-        lv_obj_add_flag(s_music_ui.playlist, LV_OBJ_FLAG_HIDDEN);
-    // The right-side list overlaps the transport: hide the complete mechanism.
-    if (s_music_ui.cassette != NULL)
+    lv_obj_t *playlist = static_cast<lv_obj_t *>(object);
+    s_music_ui.playlist_animation_value = value;
+    lv_obj_set_style_translate_x(
+        playlist, (MUSIC_SCREEN_WIDTH - MUSIC_LIST_X) * (255 - value) / 255, 0);
+    lv_obj_set_style_opa(playlist, static_cast<lv_opa_t>(value), 0);
+}
+
+static void music_playlist_animation_completed_cb(lv_anim_t *animation)
+{
+    (void)animation;
+    if (!s_music_ui.playlist_visible)
     {
-        if (visible)
-            lv_obj_add_flag(s_music_ui.cassette, LV_OBJ_FLAG_HIDDEN);
-        else
+        lv_obj_add_flag(s_music_ui.playlist, LV_OBJ_FLAG_HIDDEN);
+        if (s_music_ui.cassette != NULL)
             lv_obj_remove_flag(s_music_ui.cassette, LV_OBJ_FLAG_HIDDEN);
     }
+}
+
+static void music_playlist_set_visible(bool visible)
+{
+    if (s_music_ui.playlist == NULL || s_music_ui.playlist_visible == visible)
+        return;
+    s_music_ui.playlist_visible = visible;
+    lv_anim_delete(s_music_ui.playlist, music_playlist_animation_cb);
+    const int32_t start = s_music_ui.playlist_animation_value;
+    const int32_t end = visible ? 255 : 0;
+    music_playlist_animation_cb(s_music_ui.playlist, start);
+    lv_obj_remove_flag(s_music_ui.playlist, LV_OBJ_FLAG_HIDDEN);
+    // Keep the transport hidden until the closing transition has finished.
+    if (s_music_ui.cassette != NULL)
+        lv_obj_add_flag(s_music_ui.cassette, LV_OBJ_FLAG_HIDDEN);
+
+    lv_anim_t animation;
+    lv_anim_init(&animation);
+    lv_anim_set_var(&animation, s_music_ui.playlist);
+    lv_anim_set_values(&animation, start, end);
+    const uint32_t distance = static_cast<uint32_t>(abs(end - start));
+    lv_anim_set_duration(&animation, 1U + MUSIC_LIST_ANIM_DURATION_MS * distance / 255U);
+    lv_anim_set_path_cb(&animation, lv_anim_path_ease_in_out);
+    lv_anim_set_exec_cb(&animation, music_playlist_animation_cb);
+    lv_anim_set_completed_cb(&animation, music_playlist_animation_completed_cb);
+    lv_anim_start(&animation);
 }
 
 static void music_playlist_toggle_cb(lv_event_t *event)
@@ -1391,7 +1422,7 @@ static void music_playlist_toggle_cb(lv_event_t *event)
     (void)event;
     if (s_music_ui.playlist == NULL)
         return;
-    music_playlist_set_visible(lv_obj_has_flag(s_music_ui.playlist, LV_OBJ_FLAG_HIDDEN));
+    music_playlist_set_visible(!s_music_ui.playlist_visible);
 }
 
 static void music_playlist_close_cb(lv_event_t *event)
@@ -1423,8 +1454,7 @@ static void music_cover_create(lv_obj_t *parent)
     s_music_ui.cover = lv_obj_create(parent);
     lv_obj_set_size(s_music_ui.cover, MUSIC_COVER_SIZE, MUSIC_COVER_SIZE);
     lv_obj_set_pos(s_music_ui.cover, MUSIC_COVER_X, MUSIC_COVER_Y);
-    page_ui_apply_panel_style(s_music_ui.cover, UI_PANEL);
-    lv_obj_set_style_bg_color(s_music_ui.cover, lv_color_hex(CYBER_PANEL), 0);
+    page_ui_apply_panel_style(s_music_ui.cover, CYBER_PURPEL);
     lv_obj_set_style_border_width(s_music_ui.cover, 0, 0);
     lv_obj_set_style_radius(s_music_ui.cover, 0, 0);
     lv_obj_set_style_pad_all(s_music_ui.cover, 0, 0);
@@ -1457,7 +1487,7 @@ static void music_playlist_create(lv_obj_t *parent)
     s_music_ui.playlist = lv_obj_create(parent);
     lv_obj_set_size(s_music_ui.playlist, MUSIC_LIST_WIDTH, MUSIC_LIST_HEIGHT);
     lv_obj_set_pos(s_music_ui.playlist, MUSIC_LIST_X, MUSIC_LIST_Y);
-    page_ui_apply_panel_style(s_music_ui.playlist, CYBER_PANEL);
+    page_ui_apply_panel_style(s_music_ui.playlist, CYBER_PURPEL);
     lv_obj_set_style_border_color(s_music_ui.playlist, lv_color_hex(CYBER_MAGENTA), 0);
     lv_obj_set_style_border_width(s_music_ui.playlist, 0, 0);
     lv_obj_set_style_pad_all(s_music_ui.playlist, 22, 0);
@@ -1467,13 +1497,14 @@ static void music_playlist_create(lv_obj_t *parent)
     lv_obj_add_flag(s_music_ui.playlist, LV_OBJ_FLAG_HIDDEN);
 
     lv_obj_t *heading = page_ui_label(
-        s_music_ui.playlist, "PlayList", &lv_font_ShareTechMono1_24, CYBER_CYAN);
+        s_music_ui.playlist, "PlayList", &lv_font_ShareTechMono1_24, CYBER_MAGENTA);
     lv_obj_set_pos(heading, 0, 0);
     lv_obj_t *close = music_button(
         s_music_ui.playlist, LV_SYMBOL_CLOSE, 44, 40,
         music_playlist_close_cb, NULL);
     lv_obj_align(close, LV_ALIGN_TOP_RIGHT, 0, -4);
     lv_obj_set_style_radius(close, 0, 0);
+    lv_obj_set_style_text_color(lv_obj_get_child(close, 0), lv_color_hex(CYBER_MAGENTA), 0);
     page_ui_add_top_left_bottom_right_brackets(close, 44, 40, CYBER_YELLOW_GREEN, 0);
 
     s_music_ui.playlist_list = lv_obj_create(s_music_ui.playlist);
@@ -1498,8 +1529,9 @@ static void music_playlist_create(lv_obj_t *parent)
         lv_obj_t *item = lv_obj_create(s_music_ui.playlist_list);
         lv_obj_set_size(item, MUSIC_LIST_WIDTH - 44, 68);
         lv_obj_set_pos(item, 0, (lv_coord_t)(slot * 74U));
-        lv_obj_set_style_bg_color(item, lv_color_hex(CYBER_YELLOW_GREEN), LV_STATE_PRESSED);
-        lv_obj_set_style_bg_opa(item, LV_OPA_40, LV_STATE_PRESSED);
+        lv_obj_set_style_bg_color(item, lv_color_hex(CYBER_GREEN), LV_STATE_PRESSED);
+        lv_obj_set_style_bg_opa(item, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_bg_opa(item, LV_OPA_TRANSP, LV_STATE_PRESSED);
         lv_obj_set_style_border_width(item, 1, 0);
         lv_obj_set_style_radius(item, 8, 0);
         lv_obj_set_style_pad_all(item, 0, 0);
@@ -1514,23 +1546,23 @@ static void music_playlist_create(lv_obj_t *parent)
         lv_obj_set_size(number,4, 48);
         lv_obj_set_style_bg_opa(number, LV_OPA_100, 0);
         lv_obj_set_style_radius(number, 0, 0);
-        lv_obj_set_style_bg_color(number, lv_color_hex(CYBER_CYAN), 0);
+        lv_obj_set_style_bg_color(number, lv_color_hex(CYBER_MAGENTA), 0);
         lv_obj_align(number, LV_ALIGN_LEFT_MID, 12, 0);
         lv_obj_set_style_border_width(number, 0, 0);
         lv_obj_set_style_pad_all(number, 0, 0);
 
         lv_obj_t *title = page_ui_label(
-            item, "", &lv_font_source_han_sans_sc_16_cjk, CYBER_TEXT);
+            item, "", &lv_font_source_han_sans_sc_16_cjk, CYBER_GREEN);
         lv_obj_set_width(title, MUSIC_LIST_WIDTH - 174);
         lv_label_set_long_mode(title, LV_LABEL_LONG_MODE_DOTS);
         lv_obj_set_pos(title, 44, 8);
         lv_obj_t *artist = page_ui_label(
-            item, "", &lv_font_source_han_sans_sc_16_cjk, CYBER_MUTED);
+            item, "", &lv_font_source_han_sans_sc_16_cjk, CYBER_GREEN);
         lv_obj_set_width(artist, MUSIC_LIST_WIDTH - 174);
         lv_label_set_long_mode(artist, LV_LABEL_LONG_MODE_DOTS);
         lv_obj_set_pos(artist, 44, 38);
         lv_obj_t *duration = page_ui_label(
-            item, "--:--", &lv_font_ShareTechMono1_16, CYBER_CYAN);
+            item, "--:--", &lv_font_ShareTechMono1_16, CYBER_GREEN);
         lv_obj_set_width(duration, 58);
         lv_obj_set_style_text_align(duration, LV_TEXT_ALIGN_RIGHT, 0);
         lv_obj_align(duration, LV_ALIGN_RIGHT_MID, -12, 0);
@@ -1555,20 +1587,13 @@ static void music_playlist_update_item(size_t slot, size_t index)
     lv_obj_set_y(item, (lv_coord_t)(index * 74U));
     if (lv_obj_get_child_count(item) < 4U)
         return;
-    lv_obj_set_style_bg_color(
-        item, index == s_music_ui.current_index ? lv_color_hex(0x123523) : lv_color_hex(CYBER_BG), 0);
-    lv_obj_set_style_border_color(
-        item, index == s_music_ui.current_index ? lv_color_hex(CYBER_YELLOW_GREEN) : lv_color_hex(CYBER_GRID), 0);
+    lv_obj_set_style_bg_color(item, lv_color_hex(CYBER_GREEN), 0);
+    lv_obj_set_style_border_color(item, lv_color_hex(CYBER_MAGENTA), 0);
     lv_obj_t *number = lv_obj_get_child(item, 0);
     if (number != NULL)
     {
         lv_obj_set_style_bg_opa(number, LV_OPA_COVER, 0);
-        lv_obj_set_style_bg_color(
-            number,
-            lv_color_hex(index == s_music_ui.current_index
-                             ? CYBER_YELLOW_GREEN
-                             : CYBER_CYAN),
-            0);
+        lv_obj_set_style_bg_color(number, lv_color_hex(CYBER_MAGENTA), 0);
     }
     music_ensure_track_duration(index);
     music_label_set_if_changed(lv_obj_get_child(item, 1), s_music_ui.tracks[index].title);
@@ -1599,6 +1624,8 @@ static void music_playlist_refresh(void)
 static void music_page_destroy(Page *page)
 {
     (void)page;
+    if (s_music_ui.playlist != NULL)
+        lv_anim_delete(s_music_ui.playlist, music_playlist_animation_cb);
     if (s_music_ui.timer != NULL)
     {
         lv_timer_del(s_music_ui.timer);
@@ -1675,8 +1702,7 @@ static void music_page_create(Page *page)
     if (factory::services::board() != NULL)
         (void)factory::services::board()->setMusicNextTrackCallback(
             music_next_track_for_player, NULL);
-    lv_obj_set_style_bg_color(s_music_ui.root, lv_color_hex(CYBER_BG), 0);
-    lv_obj_set_style_pad_all(s_music_ui.root, 0, 0);
+    page_ui_setup(page, "MUSIC");
     lv_obj_set_scrollbar_mode(s_music_ui.root, LV_SCROLLBAR_MODE_OFF);
 
     music_cover_create(s_music_ui.root);
@@ -1702,7 +1728,7 @@ static void music_page_create(Page *page)
     music_spectrum_create(s_music_ui.root);
     music_cassette_create(s_music_ui.root);
     s_music_ui.audio_params_primary = page_ui_label(
-        s_music_ui.root, "--  --.- KHZ", &lv_font_ShareTechMono1_16, CYBER_CYAN);
+        s_music_ui.root, "--  --.- KHZ", &lv_font_ShareTechMono1_16, CYBER_GREEN);
     lv_obj_set_width(s_music_ui.audio_params_primary, MUSIC_SPECTRUM_WIDTH);
     lv_obj_set_height(s_music_ui.audio_params_primary, 18);
     lv_obj_set_pos(s_music_ui.audio_params_primary,
@@ -1715,12 +1741,12 @@ static void music_page_create(Page *page)
                    MUSIC_SPECTRUM_X,
                    MUSIC_VOLUME_Y + MUSIC_VOLUME_HEIGHT - 18);
     lv_obj_t *lyric_container = lv_obj_create(s_music_ui.root);
-    lv_obj_set_size(lyric_container, MUSIC_INFO_WIDTH, 200);
+    lv_obj_set_size(lyric_container, MUSIC_INFO_WIDTH, 140);
     lv_obj_set_pos(lyric_container, MUSIC_INFO_X, MUSIC_LYRICS_Y);
     lv_obj_set_style_border_width(lyric_container, 6, 0);
     lv_obj_set_style_border_side(lyric_container, LV_BORDER_SIDE_LEFT, 0);
-    lv_obj_set_style_border_color(lyric_container, lv_color_hex(CYBER_CYAN), 0);
-    lv_obj_set_style_bg_color(lyric_container, lv_color_hex(CYBER_CYAN), 0);
+    lv_obj_set_style_border_color(lyric_container, lv_color_hex(CYBER_PURPEL), 0);
+    lv_obj_set_style_bg_color(lyric_container, lv_color_hex(CYBER_PURPEL), 0);
     lv_obj_set_style_bg_grad_color(lyric_container, lv_color_hex(CYBER_BG), 0);
     lv_obj_set_style_bg_grad_dir(lyric_container, LV_GRAD_DIR_HOR, 0);
     lv_obj_set_style_bg_opa(lyric_container, LV_OPA_20, 0);
@@ -1741,7 +1767,7 @@ static void music_page_create(Page *page)
         lv_obj_set_style_text_align(s_music_ui.lyric_lines[index], LV_TEXT_ALIGN_LEFT, 0);
         lv_obj_set_style_text_opa(s_music_ui.lyric_lines[index], lyric_opacity[index], 0);
         lv_obj_set_pos(s_music_ui.lyric_lines[index], 12,
-                       14 + (lv_coord_t)(index * 34));
+                       8 + (lv_coord_t)(index * 25));
     }
 
     s_music_ui.progress = lv_slider_create(s_music_ui.root);
@@ -1762,10 +1788,10 @@ static void music_page_create(Page *page)
     lv_obj_add_event_cb(s_music_ui.progress, music_progress_changed_cb, LV_EVENT_ALL, NULL);
 
     s_music_ui.elapsed = page_ui_label(s_music_ui.root, "00:00",
-                                       &lv_font_ShareTechMono1_20, CYBER_CYAN);
+                                       &lv_font_ShareTechMono1_20, CYBER_YELLOW_GREEN);
     lv_obj_set_pos(s_music_ui.elapsed, MUSIC_INFO_X, MUSIC_PROGRESS_Y + 18);
     s_music_ui.duration = page_ui_label(s_music_ui.root, "00:00",
-                                        &lv_font_ShareTechMono1_20, CYBER_CYAN);
+                                        &lv_font_ShareTechMono1_20, CYBER_YELLOW_GREEN);
     lv_obj_set_width(s_music_ui.duration, 70);
     lv_obj_set_style_text_align(s_music_ui.duration, LV_TEXT_ALIGN_RIGHT, 0);
     lv_obj_set_pos(s_music_ui.duration,
@@ -1815,16 +1841,16 @@ static void music_page_create(Page *page)
     lv_slider_set_value(s_music_ui.volume, volume_percent, LV_ANIM_OFF);
     lv_obj_set_height(s_music_ui.volume, MUSIC_VOLUME_HEIGHT);
     lv_obj_set_style_bg_opa(s_music_ui.volume, 60, LV_PART_MAIN);
-    lv_obj_set_style_bg_color(s_music_ui.volume, lv_color_hex(CYBER_GRID), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(s_music_ui.volume, lv_color_hex(CYBER_PURPEL), LV_PART_MAIN);
     lv_obj_set_style_radius(s_music_ui.volume, 0, LV_PART_MAIN);
     lv_obj_set_style_bg_opa(s_music_ui.volume, 193, LV_PART_INDICATOR);
-    lv_obj_set_style_bg_color(s_music_ui.volume, lv_color_hex(CYBER_CYAN), LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(s_music_ui.volume, lv_color_hex(CYBER_PURPEL), LV_PART_INDICATOR);
     lv_obj_set_style_radius(s_music_ui.volume, 0, LV_PART_INDICATOR);
     lv_obj_set_style_bg_opa(s_music_ui.volume, LV_OPA_TRANSP, LV_PART_KNOB);
     lv_obj_set_ext_click_area(s_music_ui.volume, 18);
     lv_obj_add_event_cb(s_music_ui.volume, music_volume_changed_cb, LV_EVENT_ALL, NULL);
     lv_obj_t *volume_icon = page_ui_label(s_music_ui.root, LV_SYMBOL_VOLUME_MAX,
-                                          &lv_font_ShareTechMono1_20, CYBER_CYAN);
+                                          &lv_font_ShareTechMono1_20, CYBER_PURPEL);
     lv_obj_set_pos(volume_icon, 270, MUSIC_VOLUME_Y - 5);
     s_music_ui.volume_text = page_ui_label(s_music_ui.root, "0%",
                                            &lv_font_ShareTechMono1_16, CYBER_TEXT);

@@ -8,7 +8,7 @@
 #include <string.h>
 #include <sys/stat.h>
 
-#define FILE_ROOT_DIRECTORY "/sdcard"
+#define FILE_ROOT_DIRECTORY FACTORY_UI_STORAGE_ROOT
 #define FILE_PATH_MAX 256
 #define FILE_LIST_MAX 32
 
@@ -27,20 +27,6 @@ typedef struct
 } file_page_ui_t;
 
 static file_page_ui_t s_file_ui;
-
-static void file_cyber_panel(lv_obj_t *object, uint32_t background,
-                             uint32_t border, lv_coord_t radius)
-{
-    lv_obj_set_style_bg_color(object, lv_color_hex(background), 0);
-    lv_obj_set_style_bg_opa(object, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_color(object, lv_color_hex(border), 0);
-    lv_obj_set_style_border_width(object, 0, 0);
-    lv_obj_set_style_radius(object, radius, 0);
-    lv_obj_set_style_pad_all(object, 0, 0);
-    lv_obj_set_style_shadow_color(object, lv_color_hex(border), 0);
-    lv_obj_set_style_shadow_width(object, 8, 0);
-    lv_obj_set_style_shadow_opa(object, LV_OPA_20, 0);
-}
 
 static void file_format_size(size_t size, char *buffer, size_t buffer_size)
 {
@@ -161,8 +147,7 @@ static void file_render_directory(void)
         lv_obj_t *row = page_ui_panel(
             s_file_ui.list, 16, row_y, 632, 44, CYBER_PANEL);
         const bool is_parent = strcmp(entries[index].name, "..") == 0;
-        file_cyber_panel(row, CYBER_PANEL,
-                         entries[index].is_directory ? CYBER_CYAN : CYBER_MAGENTA, 0);
+        page_ui_apply_card_style(row);
         lv_obj_t *icon = page_ui_label(
             row, entries[index].is_directory ? LV_SYMBOL_DIRECTORY : LV_SYMBOL_FILE,
             &lv_font_ShareTechMono1_20,
@@ -208,21 +193,19 @@ static void file_render_directory(void)
 
 static void file_page_create(Page *page)
 {
-    lv_obj_set_style_bg_color(page->root, lv_color_hex(CYBER_BG), 0);
-    lv_obj_set_style_pad_all(page->root, 0, 0);
+    page_ui_setup(page, "FILES");
     lv_obj_set_scrollbar_mode(page->root, LV_SCROLLBAR_MODE_OFF);
     strcpy(s_file_ui.directory, FILE_ROOT_DIRECTORY);
 
-    lv_obj_t *toolbar = page_ui_panel(page->root, 28, 92, 664, 58, CYBER_PANEL);
-    file_cyber_panel(toolbar, CYBER_PANEL, CYBER_CYAN, 0);
+    lv_obj_t *toolbar = page_ui_panel(page->root, 28, PAGE_UI_CONTENT_Y, 664, 58, CYBER_PANEL);
+    page_ui_apply_card_style(toolbar, CYBER_YELLOW_GREEN);
     lv_obj_t *label = page_ui_label(toolbar, LV_SYMBOL_SD_CARD, &lv_font_ShareTechMono1_20, CYBER_CYAN);
     lv_obj_set_pos(label, 18, 17);
     s_file_ui.path_label = page_ui_label(toolbar, s_file_ui.directory, &lv_font_ShareTechMono1_16, CYBER_TEXT);
     lv_obj_set_pos(s_file_ui.path_label, 54, 19);
-    page_ui_add_top_left_bottom_right_brackets(toolbar, 664, 58, CYBER_YELLOW_GREEN, 0);
 
-    s_file_ui.list = page_ui_panel(page->root, 28, 166, 664, 452, CYBER_PANEL);
-    file_cyber_panel(s_file_ui.list, CYBER_PANEL, CYBER_CYAN, 0);
+    s_file_ui.list = page_ui_panel(page->root, 28, 202, 664, 452, CYBER_PANEL);
+    page_ui_apply_card_style(s_file_ui.list);
     lv_obj_add_flag(s_file_ui.list, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_remove_flag(s_file_ui.list, LV_OBJ_FLAG_SCROLL_ELASTIC);
     lv_obj_set_scroll_dir(s_file_ui.list, LV_DIR_VER);
@@ -233,7 +216,7 @@ static void file_page_create(Page *page)
     file_format_storage(storage_text, sizeof(storage_text));
     label = page_ui_label(
         page->root, storage_text, &lv_font_ShareTechMono1_16, CYBER_YELLOW_GREEN);
-    lv_obj_set_pos(label, 34, 650);
+    lv_obj_align(label, LV_ALIGN_BOTTOM_LEFT, 34, -PAGE_UI_BOTTOM_MARGIN);
 }
 
 static void file_page_leave(Page *page)

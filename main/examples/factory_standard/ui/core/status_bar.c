@@ -17,6 +17,10 @@
 #define STATUS_BAR_HEIGHT 48
 #define STATUS_BAR_HORIZONTAL_PADDING 32
 #define STATUS_BAR_ITEM_GAP 14
+#define STATUS_BAR_BATTERY_SEGMENTS 8
+#define STATUS_BAR_BATTERY_SEGMENT_WIDTH 4
+#define STATUS_BAR_BATTERY_SEGMENT_HEIGHT 16
+#define STATUS_BAR_BATTERY_SEGMENT_GAP 4
 
 static const char *const STATUS_BAR_TAG = "factory_status";
 static const char *const STATUS_BAR_SNTP_SERVER = "pool.ntp.org";
@@ -30,9 +34,8 @@ typedef struct
     lv_obj_t *date_label;
     lv_obj_t *wifi_icon;
     lv_obj_t *bluetooth_icon;
-    lv_obj_t *battery_icon;
     lv_obj_t *battery_label;
-    lv_obj_t *battery_bar;
+    lv_obj_t *battery_bars[STATUS_BAR_BATTERY_SEGMENTS];
     lv_obj_t *wifi_bars[4];
 } status_bar_ui_t;
 
@@ -44,22 +47,65 @@ static bool s_time_sync_attempted;
 static status_bar_status_provider_t s_status_provider;
 static void *s_status_provider_context;
 static bool s_status_monitor_started;
+static bool s_status_monitor_paused;
 static TaskHandle_t s_status_monitor_task;
 static SemaphoreHandle_t s_status_monitor_stopped;
+static SemaphoreHandle_t s_status_provider_mutex;
+static uint32_t s_status_monitor_generation;
 static lv_timer_t *s_battery_charge_timer;
-static int s_battery_charge_value;
+static int s_battery_charge_base_segments;
+static uint32_t s_battery_charge_started_ms;
 static bool s_battery_charge_animating;
+
+static int status_bar_battery_filled_segments(int percent)
+{
+    if (percent <= 0) return 0;
+    if (percent >= 100) return STATUS_BAR_BATTERY_SEGMENTS;
+    return (percent * STATUS_BAR_BATTERY_SEGMENTS + 99) / 100;
+}
+
+static void status_bar_battery_set_segment(int index, uint32_t color, lv_opa_t opacity)
+{
+    lv_obj_t *bar = s_status_ui.battery_bars[index];
+    if (bar == NULL) return;
+    const lv_color_t target = lv_color_hex(color);
+    if (!lv_color_eq(lv_obj_get_style_bg_color(bar, 0), target))
+        lv_obj_set_style_bg_color(bar, target, 0);
+    if (lv_obj_get_style_bg_opa(bar, 0) != opacity)
+        lv_obj_set_style_bg_opa(bar, opacity, 0);
+}
+
+static void status_bar_battery_set_segments(int percent, uint32_t color)
+{
+    const int filled_segments = status_bar_battery_filled_segments(percent);
+    for (int index = 0; index < STATUS_BAR_BATTERY_SEGMENTS; ++index)
+        status_bar_battery_set_segment(index, color, index < filled_segments ? LV_OPA_COVER : LV_OPA_20);
+}
+
+static void status_bar_battery_draw_charge(void)
+{
+    const uint32_t step_ms = 240, hold_ms = 300;
+    const int remaining = STATUS_BAR_BATTERY_SEGMENTS - s_battery_charge_base_segments;
+    const uint32_t fill_ms = remaining * step_ms;
+    const uint32_t phase = (lv_tick_get() - s_battery_charge_started_ms) % (fill_ms + hold_ms);
+    const int completed = phase >= fill_ms ? remaining : (int)(phase / step_ms);
+    const int active = s_battery_charge_base_segments + completed;
+    for (int index = 0; index < STATUS_BAR_BATTERY_SEGMENTS; ++index)
+    {
+        lv_opa_t opacity = index < active ? LV_OPA_COVER : LV_OPA_20;
+        if (index == active && phase < fill_ms)
+            opacity = (lv_opa_t)(LV_OPA_20 + (LV_OPA_COVER - LV_OPA_20) * (phase % step_ms) / step_ms);
+        status_bar_battery_set_segment(index, CYBER_YELLOW_GREEN, opacity);
+    }
+}
 
 static void status_bar_battery_charge_timer_cb(lv_timer_t *timer)
 {
     (void)timer;
-    if (!s_battery_charge_animating || s_status_ui.battery_bar == NULL)
+    if (!s_battery_charge_animating)
         return;
 
-    s_battery_charge_value += 4;
-    if (s_battery_charge_value > 100)
-        s_battery_charge_value = 0;
-    lv_bar_set_value(s_status_ui.battery_bar, s_battery_charge_value, LV_ANIM_OFF);
+    status_bar_battery_draw_charge();
 }
 
 static void status_bar_monitor_task(void *argument)
@@ -67,23 +113,25 @@ static void status_bar_monitor_task(void *argument)
     (void)argument;
     while (true)
     {
-        // Share the LVGL lock with sleep preparation: it drains any in-flight
-        // provider read before pausing refresh and removing the PMIC/C5.
-        // Keep this task alive; polling resumes with the display refresh timer.
-        ui_lock();
-        lv_display_t *display = lv_display_get_default();
-        lv_timer_t *refresh_timer = display != NULL
-                                        ? lv_display_get_refr_timer(display)
-                                        : NULL;
-        if (refresh_timer != NULL && !lv_timer_get_paused(refresh_timer))
+        // Hardware/RPC reads can block during BLE/Wi-Fi activity. Serialize
+        // them with sleep preparation, without holding the LVGL/UI lock.
+        status_info_t status = {.battery_percent = -1};
+        bool sampled = false;
+        uint32_t generation;
+        xSemaphoreTake(s_status_provider_mutex, portMAX_DELAY);
+        generation = s_status_monitor_generation;
+        if (!s_status_monitor_paused)
         {
-            status_info_t status = {
-                .battery_percent = -1,
-            };
             if (s_status_provider != NULL)
                 s_status_provider(&status, s_status_provider_context);
-            status_bar_update(&status);
+            sampled = true;
         }
+        xSemaphoreGive(s_status_provider_mutex);
+        // Never wait for the UI while holding the provider mutex: sleep
+        // preparation holds the UI lock while draining the provider.
+        ui_lock();
+        if (sampled && !s_status_monitor_paused && generation == s_status_monitor_generation)
+            status_bar_update(&status);
         ui_unlock();
         if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000)) != 0U)
             break;
@@ -107,7 +155,7 @@ static void status_bar_time_sync_task(void *argument)
     if (result == ESP_OK)
     {
         result = ESP_ERR_TIMEOUT;
-        for (int attempt = 0; attempt < 10; ++attempt)
+        for (int attempt = 0; attempt < 5; ++attempt)
         {
             result = esp_netif_sntp_sync_wait(pdMS_TO_TICKS(2000));
             if (result == ESP_OK)
@@ -238,12 +286,11 @@ static void status_bar_refresh(void)
         lv_obj_set_style_bg_opa(s_status_ui.wifi_bars[index],
                                 index < wifi_level ? LV_OPA_COVER : 21, 0);
 
-    uint32_t bluetooth_color = CYBER_YELLOW_GREEN;
     lv_obj_set_style_text_color(
-        s_status_ui.bluetooth_icon, lv_color_hex(bluetooth_color), 0);
+        s_status_ui.bluetooth_icon, lv_color_hex(CYBER_YELLOW_GREEN), 0);
     lv_obj_set_style_text_opa(
         s_status_ui.bluetooth_icon,
-        s_status_info.bluetooth_enabled && s_status_info.bluetooth_connected
+        s_status_info.bluetooth_enabled
             ? LV_OPA_COVER
             : 21,
         0);
@@ -264,26 +311,27 @@ static void status_bar_refresh(void)
         lv_label_set_text(s_status_ui.battery_label, "--%");
     }
     lv_obj_set_style_text_color(
-        s_status_ui.battery_label, lv_color_hex(battery_color), 0);
-    lv_obj_set_style_bg_color(
-        s_status_ui.battery_bar, lv_color_hex(battery_color), 0);
-    lv_obj_set_style_bg_color(
-        s_status_ui.battery_bar, lv_color_hex(battery_color), LV_PART_INDICATOR);
-
+        s_status_ui.battery_label, lv_color_hex(CYBER_MAGENTA), 0);
     // Do not start an indeterminate charging animation when the gauge read
     // failed.  The provider can still obtain a transient power-state sample
     // while the battery percentage is unavailable during attach/detach.
-    if (s_status_info.battery_charging && battery_percent >= 0 &&
-        s_status_ui.battery_bar != NULL)
+    const int base_segments = status_bar_battery_filled_segments(battery_percent);
+    if (s_status_info.battery_charging && battery_percent >= 0 && base_segments < STATUS_BAR_BATTERY_SEGMENTS &&
+        s_status_ui.battery_bars[0] != NULL)
     {
-        if (!s_battery_charge_animating)
+        if (!s_battery_charge_animating || base_segments != s_battery_charge_base_segments)
         {
             s_battery_charge_animating = true;
-            s_battery_charge_value = 0;
-            lv_bar_set_value(s_status_ui.battery_bar, 0, LV_ANIM_OFF);
+            s_battery_charge_base_segments = base_segments;
+            s_battery_charge_started_ms = lv_tick_get();
             if (s_battery_charge_timer != NULL)
+            {
+                lv_timer_reset(s_battery_charge_timer);
                 lv_timer_resume(s_battery_charge_timer);
+            }
         }
+        // Periodic status samples must not overwrite or restart the animation.
+        status_bar_battery_draw_charge();
     }
     else
     {
@@ -293,8 +341,8 @@ static void status_bar_refresh(void)
             if (s_battery_charge_timer != NULL)
                 lv_timer_pause(s_battery_charge_timer);
         }
-        lv_bar_set_value(s_status_ui.battery_bar,
-                         battery_percent >= 0 ? battery_percent : 0, LV_ANIM_OFF);
+        status_bar_battery_set_segments(
+            battery_percent >= 0 ? battery_percent : 0, battery_color);
     }
 }
 
@@ -337,28 +385,35 @@ void status_bar_create(void)
     lv_obj_set_size(s_status_ui.bluetooth_icon, 36, 36);
     lv_obj_set_style_text_font(s_status_ui.bluetooth_icon, &lv_font_ShareTechMono1_32, 0);
     lv_obj_set_style_text_align(s_status_ui.bluetooth_icon, LV_TEXT_ALIGN_CENTER, 0);
-    s_status_ui.battery_icon =
-        NULL;
     s_status_ui.battery_label =
         status_bar_label_create(s_status_ui.container, "--%");
     lv_obj_set_pos(s_status_ui.battery_label, 590, 0);
     lv_obj_set_size(s_status_ui.battery_label, 60, 24);
     lv_obj_set_style_text_font(s_status_ui.battery_label, &lv_font_ShareTechMono1_24, 0);
-    lv_obj_set_style_text_color(s_status_ui.battery_label, lv_color_hex(CYBER_YELLOW_GREEN), 0);
+    lv_obj_set_style_text_color(s_status_ui.battery_label, lv_color_hex(CYBER_MAGENTA), 0);
 
-    s_status_ui.battery_bar = lv_bar_create(s_status_ui.container);
-    lv_obj_set_pos(s_status_ui.battery_bar, 590, 30);
-    lv_obj_set_size(s_status_ui.battery_bar, 60, 16);
-    lv_bar_set_range(s_status_ui.battery_bar, 0, 100);
-    lv_obj_set_style_bg_opa(s_status_ui.battery_bar, 60, 0);
-    lv_obj_set_style_bg_color(s_status_ui.battery_bar, lv_color_hex(CYBER_YELLOW_GREEN), 0);
-    lv_obj_set_style_radius(s_status_ui.battery_bar, 0, 0);
-    lv_obj_set_style_bg_color(s_status_ui.battery_bar, lv_color_hex(CYBER_YELLOW_GREEN), LV_PART_INDICATOR);
-    lv_obj_set_style_bg_opa(s_status_ui.battery_bar, LV_OPA_COVER, LV_PART_INDICATOR);
-    lv_obj_set_style_radius(s_status_ui.battery_bar, 0, LV_PART_INDICATOR);
+    for (int index = 0; index < STATUS_BAR_BATTERY_SEGMENTS; ++index)
+    {
+        lv_obj_t *segment = lv_obj_create(s_status_ui.container);
+        lv_obj_set_pos(
+            segment,
+            590 + index * (STATUS_BAR_BATTERY_SEGMENT_WIDTH + STATUS_BAR_BATTERY_SEGMENT_GAP),
+            30);
+        lv_obj_set_size(
+            segment,
+            STATUS_BAR_BATTERY_SEGMENT_WIDTH,
+            STATUS_BAR_BATTERY_SEGMENT_HEIGHT);
+        lv_obj_set_style_bg_color(segment, lv_color_hex(CYBER_YELLOW_GREEN), 0);
+        lv_obj_set_style_bg_opa(segment, LV_OPA_20, 0);
+        lv_obj_set_style_border_width(segment, 0, 0);
+        lv_obj_set_style_radius(segment, 0, 0);
+        lv_obj_set_style_pad_all(segment, 0, 0);
+        lv_obj_remove_flag(segment, (lv_obj_flag_t)(LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE));
+        s_status_ui.battery_bars[index] = segment;
+    }
 
     s_battery_charge_timer = lv_timer_create(
-        status_bar_battery_charge_timer_cb, 50, NULL);
+        status_bar_battery_charge_timer_cb, 40, NULL);
     lv_timer_pause(s_battery_charge_timer);
 
     status_bar_refresh();
@@ -388,7 +443,9 @@ void status_bar_start_monitor(
         return;
     if (s_status_monitor_stopped == NULL)
         s_status_monitor_stopped = xSemaphoreCreateBinary();
-    if (s_status_monitor_stopped == NULL)
+    if (s_status_provider_mutex == NULL)
+        s_status_provider_mutex = xSemaphoreCreateMutex();
+    if (s_status_monitor_stopped == NULL || s_status_provider_mutex == NULL)
     {
         ESP_LOGE(STATUS_BAR_TAG, "status monitor stop semaphore creation failed");
         return;
@@ -411,6 +468,18 @@ void status_bar_start_monitor(
         s_status_provider_context = NULL;
         ESP_LOGE(STATUS_BAR_TAG, "status monitor task creation failed");
     }
+}
+
+void status_bar_set_monitor_paused(bool paused)
+{
+    ui_lock();
+    if (s_status_provider_mutex != NULL)
+        xSemaphoreTake(s_status_provider_mutex, portMAX_DELAY);
+    s_status_monitor_paused = paused;
+    ++s_status_monitor_generation;
+    if (s_status_provider_mutex != NULL)
+        xSemaphoreGive(s_status_provider_mutex);
+    ui_unlock();
 }
 
 esp_err_t status_bar_stop_monitor(void)

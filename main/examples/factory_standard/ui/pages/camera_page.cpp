@@ -16,7 +16,7 @@
 #define CAMERA_WIDTH 720
 #define CAMERA_HEIGHT 720
 #define CAMERA_MARGIN 40
-#define CAMERA_BOTTOM_MARGIN 28
+#define CAMERA_BOTTOM_MARGIN PAGE_UI_BOTTOM_MARGIN
 #define CAMERA_CYBER_BG CYBER_BG
 #define CAMERA_CYBER_PANEL CYBER_PANEL
 #define CAMERA_CYBER_GREEN CYBER_GREEN
@@ -75,7 +75,7 @@ static int camera_photo_compare(const void *left, const void *right)
 static void camera_scan_photos(void)
 {
     s_camera_photo_count = 0U;
-    DIR *directory = opendir("/sdcard/camera");
+    DIR *directory = opendir(FACTORY_UI_STORAGE_ROOT "/camera");
     if (directory == NULL)
         return;
     struct dirent *entry;
@@ -87,7 +87,7 @@ static void camera_scan_photos(void)
             strcasecmp(name + length - 4U, ".JPG") != 0)
             continue;
         snprintf(s_camera_photo_paths[s_camera_photo_count],
-                 sizeof(s_camera_photo_paths[0]), "/sdcard/camera/%s", name);
+                 sizeof(s_camera_photo_paths[0]), FACTORY_UI_STORAGE_ROOT "/camera/%s", name);
         ++s_camera_photo_count;
     }
     closedir(directory);
@@ -305,43 +305,6 @@ static void camera_gesture_passthrough(lv_obj_t *object)
     lv_obj_add_flag(object, LV_OBJ_FLAG_GESTURE_BUBBLE);
 }
 
-static lv_obj_t *camera_line(lv_obj_t *parent, lv_coord_t x, lv_coord_t y,
-                             lv_coord_t width, lv_coord_t height, uint32_t color,
-                             lv_opa_t opacity)
-{
-    lv_obj_t *line = lv_obj_create(parent);
-    lv_obj_set_size(line, width, height);
-    lv_obj_set_pos(line, x, y);
-    lv_obj_set_style_bg_color(line, lv_color_hex(color), 0);
-    lv_obj_set_style_bg_opa(line, opacity, 0);
-    lv_obj_set_style_border_width(line, 0, 0);
-    lv_obj_set_style_radius(line, 0, 0);
-    lv_obj_set_style_pad_all(line, 0, 0);
-    lv_obj_set_style_shadow_color(line, lv_color_hex(color), 0);
-    lv_obj_set_style_shadow_width(line, 5, 0);
-    lv_obj_set_style_shadow_opa(line, LV_OPA_30, 0);
-    camera_gesture_passthrough(line);
-    return line;
-}
-
-static void camera_corner_marks(lv_obj_t *parent, lv_coord_t x, lv_coord_t y,
-                                lv_coord_t width, lv_coord_t height)
-{
-    const lv_coord_t left = x - 6;
-    const lv_coord_t top = y - 6;
-    const lv_coord_t right = x + width + 3;
-    const lv_coord_t bottom = y + height + 3;
-    const uint32_t color = CAMERA_CYBER_YELLOW;
-    camera_line(parent, left, top, 30, 3, color, LV_OPA_COVER);
-    camera_line(parent, left, top, 3, 30, color, LV_OPA_COVER);
-    camera_line(parent, right - 27, top, 30, 3, color, LV_OPA_COVER);
-    camera_line(parent, right, top, 3, 30, color, LV_OPA_COVER);
-    camera_line(parent, left, bottom, 30, 3, color, LV_OPA_COVER);
-    camera_line(parent, left, bottom - 27, 3, 30, color, LV_OPA_COVER);
-    camera_line(parent, right - 27, bottom, 30, 3, color, LV_OPA_COVER);
-    camera_line(parent, right, bottom - 27, 3, 30, color, LV_OPA_COVER);
-}
-
 static void camera_capture_cb(lv_event_t *event)
 {
     lv_obj_t *status = static_cast<lv_obj_t *>(lv_event_get_user_data(event));
@@ -531,15 +494,14 @@ static void camera_page_create(Page *page)
     s_camera_decode_done = false;
     s_camera_decode_queued = false;
     s_camera_delete_status_pending = false;
-    lv_obj_set_style_bg_color(page->root, lv_color_hex(CAMERA_CYBER_BG), 0);
-    lv_obj_set_style_pad_all(page->root, 0, 0);
+    page_ui_setup(page, "CAMERA");
     lv_obj_set_scrollbar_mode(page->root, LV_SCROLLBAR_MODE_OFF);
     lv_obj_clear_flag(page->root, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_clear_flag(page->root, LV_OBJ_FLAG_SCROLL_CHAIN_HOR);
     lv_obj_clear_flag(page->root, LV_OBJ_FLAG_SCROLL_CHAIN_VER);
 
     const lv_coord_t preview_x = CAMERA_MARGIN;
-    const lv_coord_t preview_y = 54;
+    const lv_coord_t preview_y = PAGE_UI_CONTENT_Y;
     const lv_coord_t preview_w = CAMERA_WIDTH - CAMERA_MARGIN * 2;
     const lv_coord_t preview_h = CAMERA_PREVIEW_HEIGHT;
     lv_obj_t *preview = lv_obj_create(page->root);
@@ -560,7 +522,8 @@ static void camera_page_create(Page *page)
     lv_obj_set_style_shadow_width(preview, 14, 0);
     lv_obj_set_style_shadow_opa(preview, LV_OPA_20, 0);
     camera_gesture_passthrough(preview);
-    camera_corner_marks(page->root, preview_x, preview_y, preview_w, preview_h);
+    page_ui_add_top_left_bottom_right_brackets(preview, preview_w, preview_h,
+                                               CAMERA_CYBER_YELLOW, 6);
 
     s_camera_pixels = static_cast<uint16_t *>(heap_caps_malloc(
         (size_t)CAMERA_PREVIEW_WIDTH * CAMERA_PREVIEW_HEIGHT * sizeof(uint16_t),
@@ -614,73 +577,69 @@ static void camera_page_create(Page *page)
                                     &lv_font_ShareTechMono1_16, CAMERA_CYBER_MUTED);
     lv_obj_set_width(s_camera_status, 440);
     lv_label_set_long_mode(s_camera_status, LV_LABEL_LONG_MODE_DOTS);
-    lv_obj_set_pos(s_camera_status, CAMERA_MARGIN, 488);
+    // Two 16 px text rows with an 8 px gap, centered beside the capture button.
+    const lv_coord_t resolution_y = preview_y + preview_h + 16;
+    const lv_coord_t status_y = resolution_y + 36;
+    const lv_coord_t text_row_step = 24;
+    lv_obj_set_pos(s_camera_status, CAMERA_MARGIN, status_y);
 
     s_camera_resolution = page_ui_label(page->root, "FRAME // -- x --",
                                         &lv_font_ShareTechMono1_16,
                                         CAMERA_CYBER_MUTED);
-    lv_obj_set_pos(s_camera_resolution, CAMERA_MARGIN, 442);
+    lv_obj_set_pos(s_camera_resolution, CAMERA_MARGIN, resolution_y);
     s_camera_fps = page_ui_label(page->root, "-- FPS",
                                  &lv_font_ShareTechMono1_16, CAMERA_CYBER_GREEN);
     lv_obj_set_width(s_camera_fps, 130);
     lv_obj_set_style_text_align(s_camera_fps, LV_TEXT_ALIGN_RIGHT, 0);
-    lv_obj_set_pos(s_camera_fps, CAMERA_WIDTH - CAMERA_MARGIN - 130, 442);
+    lv_obj_set_pos(s_camera_fps, CAMERA_WIDTH - CAMERA_MARGIN - 130, resolution_y);
 
     s_camera_capture = page_ui_button(page->root, LV_SYMBOL_IMAGE, "CAPTURE",
                                       176, 48, camera_capture_cb, s_camera_status);
-    lv_obj_set_pos(s_camera_capture, CAMERA_WIDTH - CAMERA_MARGIN - 176, 488);
-    lv_obj_set_style_bg_color(s_camera_capture, lv_color_hex(CAMERA_CYBER_PANEL), 0);
-    lv_obj_set_style_bg_color(s_camera_capture, lv_color_hex(CAMERA_CYBER_CYAN), LV_STATE_PRESSED);
-    lv_obj_set_style_bg_opa(s_camera_capture, LV_OPA_COVER, 0);
-    lv_obj_set_style_bg_opa(s_camera_capture, LV_OPA_40, LV_STATE_PRESSED);
-    lv_obj_set_style_border_color(s_camera_capture, lv_color_hex(CAMERA_CYBER_CYAN), 0);
-    lv_obj_set_style_border_width(s_camera_capture, 1, 0);
-    lv_obj_set_style_border_opa(s_camera_capture, LV_OPA_40, 0);
-    lv_obj_set_style_radius(s_camera_capture, 0, 0);
-    lv_obj_set_style_shadow_color(s_camera_capture, lv_color_hex(CAMERA_CYBER_CYAN), 0);
-    lv_obj_set_style_shadow_width(s_camera_capture, 10, 0);
-    lv_obj_set_style_shadow_opa(s_camera_capture, LV_OPA_30, 0);
+    lv_obj_set_pos(s_camera_capture, CAMERA_WIDTH - CAMERA_MARGIN - 176, status_y - 4);
+    page_ui_apply_card_style(s_camera_capture);
     lv_obj_set_style_text_font(lv_obj_get_child(s_camera_capture, 0),
                                &lv_font_ShareTechMono1_20, 0);
     lv_obj_set_style_text_color(lv_obj_get_child(s_camera_capture, 0),
-                                lv_color_hex(CAMERA_CYBER_CYAN), 0);
+                                lv_color_hex(CAMERA_CYBER_GREEN), 0);
     lv_obj_add_state(s_camera_capture, LV_STATE_DISABLED);
     s_camera_frame_timer = lv_timer_create(camera_frame_update_timer, 100, NULL);
 
     lv_obj_t *storage = page_ui_label(page->root, "OUTPUT // SD:/CAMERA",
-                                      &lv_font_ShareTechMono1_16, CAMERA_CYBER_CYAN);
-    lv_obj_set_pos(storage, CAMERA_MARGIN, 506);
+                                      &lv_font_ShareTechMono1_16, CAMERA_CYBER_GREEN);
+    lv_obj_set_pos(storage, CAMERA_MARGIN, status_y + text_row_step);
     lv_obj_t *capture_caption = page_ui_label(page->root, "CAPTURE FRAME",
                                               &lv_font_ShareTechMono1_16,
                                               CAMERA_CYBER_YELLOW);
-    lv_obj_set_pos(capture_caption, CAMERA_MARGIN, 542);
+    const lv_coord_t caption_y = CAMERA_HEIGHT - CAMERA_BOTTOM_MARGIN - 90 - text_row_step;
+    lv_obj_set_pos(capture_caption, 220, caption_y);
     lv_obj_t *mode = page_ui_label(page->root, "PHOTO MODE  /  RGB565 BMP",
                                    &lv_font_ShareTechMono1_16, CAMERA_CYBER_MUTED);
     lv_obj_set_width(mode, 250);
     lv_obj_set_style_text_align(mode, LV_TEXT_ALIGN_RIGHT, 0);
-    lv_obj_set_pos(mode, CAMERA_WIDTH - CAMERA_MARGIN - 250, 542);
+    lv_obj_set_pos(mode, CAMERA_WIDTH - CAMERA_MARGIN - 250, caption_y);
 
     lv_obj_t *recent = page_ui_label(page->root, "LAST CAPTURE",
                                      &lv_font_ShareTechMono1_16, CAMERA_CYBER_YELLOW);
-    lv_obj_set_pos(recent, CAMERA_MARGIN, 580);
+    lv_obj_set_pos(recent, CAMERA_MARGIN, caption_y);
     s_camera_thumbnail = lv_image_create(page->root);
     lv_obj_set_size(s_camera_thumbnail, 160, 90);
-    lv_obj_set_pos(s_camera_thumbnail, CAMERA_MARGIN, 600);
+    lv_obj_set_pos(s_camera_thumbnail, CAMERA_MARGIN, CAMERA_HEIGHT - CAMERA_BOTTOM_MARGIN - 90);
     lv_obj_add_flag(s_camera_thumbnail, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(s_camera_thumbnail, camera_photo_preview_cb, LV_EVENT_CLICKED, NULL);
     lv_obj_set_style_bg_color(s_camera_thumbnail, lv_color_hex(CAMERA_CYBER_CYAN),
                               LV_STATE_PRESSED);
     lv_obj_set_style_bg_opa(s_camera_thumbnail, LV_OPA_40, LV_STATE_PRESSED);
-    lv_obj_set_style_border_color(s_camera_thumbnail, lv_color_hex(CAMERA_CYBER_CYAN), 0);
-    lv_obj_set_style_border_width(s_camera_thumbnail, 1, 0);
+    lv_obj_set_style_border_color(s_camera_thumbnail, lv_color_hex(CYBER_PURPEL), 0);
+    lv_obj_set_style_border_width(s_camera_thumbnail, 2, 0);
     lv_obj_set_style_radius(s_camera_thumbnail, 0, 0);
     lv_obj_set_style_bg_color(s_camera_thumbnail, lv_color_hex(CAMERA_CYBER_PANEL), 0);
     lv_obj_set_style_bg_opa(s_camera_thumbnail, LV_OPA_COVER, 0);
 
     s_camera_delete = page_ui_button(page->root, LV_SYMBOL_TRASH, "DELETE PHOTO",
                                      176, 58, camera_delete_cb, NULL);
+    // Keep the button's shadow above the reserved bottom strip as well.
     lv_obj_set_pos(s_camera_delete, CAMERA_WIDTH - CAMERA_MARGIN - 176,
-                   CAMERA_HEIGHT - CAMERA_BOTTOM_MARGIN - 58);
+                   CAMERA_HEIGHT - CAMERA_BOTTOM_MARGIN - 58 - 2);
     lv_obj_set_style_bg_color(s_camera_delete, lv_color_hex(CAMERA_CYBER_PANEL), 0);
     lv_obj_set_style_bg_color(s_camera_delete, lv_color_hex(CAMERA_CYBER_MAGENTA),
                               LV_STATE_PRESSED);
@@ -709,30 +668,14 @@ static void camera_page_create(Page *page)
                    CAMERA_HEIGHT - CAMERA_BOTTOM_MARGIN - 48);
     lv_obj_set_pos(s_camera_next, 362,
                    CAMERA_HEIGHT - CAMERA_BOTTOM_MARGIN - 48);
-    lv_obj_set_style_bg_color(s_camera_previous, lv_color_hex(CAMERA_CYBER_PANEL), 0);
-    lv_obj_set_style_bg_color(s_camera_next, lv_color_hex(CAMERA_CYBER_PANEL), 0);
-    lv_obj_set_style_bg_color(s_camera_previous, lv_color_hex(CAMERA_CYBER_CYAN),
-                              LV_STATE_PRESSED);
-    lv_obj_set_style_bg_color(s_camera_next, lv_color_hex(CAMERA_CYBER_CYAN),
-                              LV_STATE_PRESSED);
-    lv_obj_set_style_bg_opa(s_camera_previous, LV_OPA_40, LV_STATE_PRESSED);
-    lv_obj_set_style_bg_opa(s_camera_next, LV_OPA_40, LV_STATE_PRESSED);
-    lv_obj_set_style_border_color(s_camera_previous, lv_color_hex(CAMERA_CYBER_CYAN), 0);
-    lv_obj_set_style_border_color(s_camera_next, lv_color_hex(CAMERA_CYBER_CYAN), 0);
-    lv_obj_set_style_border_width(s_camera_previous, 1, 0);
-    lv_obj_set_style_border_width(s_camera_next, 1, 0);
-    lv_obj_set_style_border_opa(s_camera_previous, LV_OPA_40, 0);
-    lv_obj_set_style_border_opa(s_camera_next, LV_OPA_40, 0);
-    lv_obj_set_style_radius(s_camera_previous, 0, 0);
-    lv_obj_set_style_radius(s_camera_next, 0, 0);
-    lv_obj_set_style_pad_all(s_camera_previous, 0, 0);
-    lv_obj_set_style_pad_all(s_camera_next, 0, 0);
+    page_ui_apply_card_style(s_camera_previous);
+    page_ui_apply_card_style(s_camera_next);
     lv_obj_t *previous_label = lv_obj_get_child(s_camera_previous, 0);
     lv_obj_t *next_label = lv_obj_get_child(s_camera_next, 0);
     lv_obj_set_style_text_font(previous_label, &lv_font_ShareTechMono1_16, 0);
     lv_obj_set_style_text_font(next_label, &lv_font_ShareTechMono1_16, 0);
-    lv_obj_set_style_text_color(previous_label, lv_color_hex(CAMERA_CYBER_CYAN), 0);
-    lv_obj_set_style_text_color(next_label, lv_color_hex(CAMERA_CYBER_CYAN), 0);
+    lv_obj_set_style_text_color(previous_label, lv_color_hex(CAMERA_CYBER_GREEN), 0);
+    lv_obj_set_style_text_color(next_label, lv_color_hex(CAMERA_CYBER_GREEN), 0);
     lv_obj_center(previous_label);
     lv_obj_center(next_label);
     lv_obj_add_state(s_camera_previous, LV_STATE_DISABLED);

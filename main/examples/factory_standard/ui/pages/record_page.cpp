@@ -9,16 +9,18 @@
 #include <strings.h>
 #include <dirent.h>
 #include <esp_vfs_fat.h>
+#include <esp_log.h>
 
 #define RECORD_SCREEN_WIDTH 720
 #define RECORD_SCREEN_HEIGHT 720
 #define RECORD_SIDE_MARGIN 28
+#define RECORD_BOTTOM_MARGIN PAGE_UI_BOTTOM_MARGIN
 #define RECORD_CONTENT_WIDTH (RECORD_SCREEN_WIDTH - RECORD_SIDE_MARGIN * 2)
 #define RECORD_WAVE_BARS 64
 #define RECORD_WAVE_SCROLL_STEP 4
 #define RECORD_MAX_FILES 3
 #define RECORD_DB_UPDATE_MS 100
-#define RECORD_DIRECTORY "/sdcard/record"
+#define RECORD_DIRECTORY FACTORY_UI_STORAGE_ROOT "/record"
 #define RECORD_FILE_LIMIT 64
 #define RECORD_ROW_CACHE 5
 #define RECORD_FILE_NAME_SIZE 96
@@ -39,6 +41,81 @@ static lv_obj_t *s_record_wave_bars[RECORD_WAVE_BARS];
 static uint8_t s_record_wave_heights[RECORD_WAVE_BARS];
 static lv_timer_t *s_record_db_timer;
 static bool s_record_page_active;
+
+enum class RecordActivity { idle, recording, cache_playback, file_playback };
+static RecordActivity s_record_activity = RecordActivity::idle;
+static char s_background_music_path[192];
+static uint32_t s_background_music_position;
+static bool s_background_music_paused;
+static bool s_background_music_replaced;
+
+static void record_activity_finish(void)
+{
+    s_record_activity = RecordActivity::idle;
+    if (s_background_music_path[0] == '\0')
+        return;
+
+    if (s_background_music_replaced)
+    {
+        if (!music_audio_play(s_background_music_path))
+            ESP_LOGW("record_page", "Could not restore background music");
+        else
+        {
+            if (s_background_music_position > 0U)
+                (void)music_audio_seek_ms(s_background_music_position);
+            if (s_background_music_paused)
+                music_audio_pause(true);
+        }
+    }
+    else
+    {
+        char current[192];
+        if (!s_background_music_paused && music_audio_is_paused() &&
+            music_audio_current_path(current, sizeof(current)) &&
+            strcmp(current, s_background_music_path) == 0)
+            music_audio_pause(false);
+    }
+    s_background_music_path[0] = '\0';
+    s_background_music_replaced = false;
+}
+
+static bool record_activity_begin(RecordActivity activity)
+{
+    if (s_record_activity != RecordActivity::idle)
+        return false;
+
+    s_background_music_path[0] = '\0';
+    s_background_music_replaced = false;
+    if (music_audio_is_playing() || music_audio_is_paused())
+    {
+        if (!music_audio_current_path(s_background_music_path, sizeof(s_background_music_path)))
+            return false;
+        s_background_music_paused = music_audio_is_paused();
+        if (!s_background_music_paused)
+        {
+            music_audio_pause(true);
+            if (!music_audio_is_paused())
+            {
+                s_background_music_path[0] = '\0';
+                return false;
+            }
+        }
+        s_background_music_position = music_audio_position_ms();
+    }
+    s_record_activity = activity;
+    return true;
+}
+
+static void record_activity_update(void)
+{
+    const bool finished =
+        (s_record_activity == RecordActivity::recording && !record_audio_is_recording()) ||
+        (s_record_activity == RecordActivity::cache_playback && !record_audio_is_playing()) ||
+        (s_record_activity == RecordActivity::file_playback &&
+         !music_audio_is_playing() && !music_audio_is_paused());
+    if (finished)
+        record_activity_finish();
+}
 
 typedef struct
 {
@@ -62,16 +139,13 @@ static void record_gesture_passthrough(lv_obj_t *object)
 }
 
 static lv_obj_t *record_panel(lv_obj_t *parent, lv_coord_t x, lv_coord_t y,
-                              lv_coord_t width, lv_coord_t height)
+                              lv_coord_t width, lv_coord_t height,
+                              uint32_t accent = 0U)
 {
     lv_obj_t *panel = lv_obj_create(parent);
     lv_obj_set_size(panel, width, height);
     lv_obj_set_pos(panel, x, y);
-    lv_obj_set_style_bg_color(panel, lv_color_hex(CYBER_PANEL), 0);
-    lv_obj_set_style_bg_opa(panel, LV_OPA_70, 0);
-    lv_obj_set_style_border_color(panel, lv_color_hex(CYBER_GRID), 0);
-    lv_obj_set_style_border_width(panel, 0, 0);
-    lv_obj_set_style_radius(panel, 0, 0);
+    page_ui_apply_card_style(panel, accent);
     lv_obj_set_style_pad_all(panel, 0, 0);
     record_gesture_passthrough(panel);
     return panel;
@@ -135,18 +209,12 @@ static lv_obj_t *record_level_meter(lv_obj_t *parent, lv_coord_t x, lv_coord_t y
 }
 
 static void record_waveform_channel(lv_obj_t *parent, lv_coord_t start_x,
-                                    lv_coord_t center_y, uint32_t primary_color,
-                                    uint32_t accent_color, uint32_t tertiary_color,
-                                    uint8_t phase)
+                                    lv_coord_t center_y, uint32_t color)
 {
     for (size_t index = 0U; index < RECORD_WAVE_BARS; ++index)
     {
         // Keep all bars at the same baseline until live audio levels are available.
         const lv_coord_t height = 12;
-        const uint32_t color = (index + phase) % 3U == 0U
-                                   ? primary_color
-                                   : (index + phase) % 3U == 1U ? accent_color
-                                                               : tertiary_color;
         lv_obj_t *bar = lv_obj_create(parent);
         lv_obj_set_size(bar, 2, height);
         // The waveform coordinates are relative to the wave panel.  Using
@@ -155,7 +223,7 @@ static void record_waveform_channel(lv_obj_t *parent, lv_coord_t start_x,
         lv_obj_set_pos(bar, start_x + (lv_coord_t)(index * 5U),
                        center_y - height / 2);
         lv_obj_set_style_bg_color(bar, lv_color_hex(color), 0);
-        lv_obj_set_style_bg_opa(bar, index % 3U == 0U ? LV_OPA_70 : LV_OPA_COVER, 0);
+        lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
         lv_obj_set_style_border_width(bar, 0, 0);
         lv_obj_set_style_radius(bar, 0, 0);
         lv_obj_set_style_pad_all(bar, 0, 0);
@@ -167,10 +235,19 @@ static void record_waveform_channel(lv_obj_t *parent, lv_coord_t start_x,
     }
 }
 
+static bool record_file_is_playing(void)
+{
+    // Saved recordings share the music player; ignore background music.
+    char path[192];
+    return music_audio_is_playing() &&
+           music_audio_current_path(path, sizeof(path)) &&
+           strncmp(path, RECORD_DIRECTORY "/", sizeof(RECORD_DIRECTORY)) == 0;
+}
+
 static void record_waveform_update(void)
 {
     const bool record_playing = record_audio_is_recording() || record_audio_is_playing();
-    const bool music_playing = music_audio_is_playing();
+    const bool music_playing = record_file_is_playing();
     const bool music_paused = music_playing && music_audio_is_paused();
     if (!record_playing && !music_playing)
         return;
@@ -224,9 +301,9 @@ static void record_waveform_update(void)
     for (size_t index = 0U; index < RECORD_WAVE_BARS; ++index)
     {
         const uint8_t smoothed = s_record_wave_heights[index];
-        const lv_coord_t height = (lv_coord_t)(6U + smoothed * 104U / 100U);
+        const lv_coord_t height = (lv_coord_t)(6U + smoothed * 80U / 100U);
         lv_obj_set_height(s_record_wave_bars[index], height);
-        lv_obj_set_y(s_record_wave_bars[index], 153 - height / 2);
+        lv_obj_set_y(s_record_wave_bars[index], 133 - height / 2);
     }
 }
 
@@ -239,7 +316,7 @@ static void record_microphone_header(lv_obj_t *parent, lv_coord_t x,
     lv_obj_set_pos(name, x, 42);
 
     lv_obj_t *value = page_ui_label(parent, db,
-                                    &lv_font_ShareTechMono1_24, CYBER_TEXT);
+                                    &lv_font_ShareTechMono1_24, color);
     lv_obj_set_width(value, 122);
     lv_obj_set_style_text_align(value, LV_TEXT_ALIGN_RIGHT, 0);
     lv_obj_set_pos(value, x + 174, 35);
@@ -249,7 +326,7 @@ static void record_microphone_header(lv_obj_t *parent, lv_coord_t x,
         s_record_right_db = value;
 
     lv_obj_t *level = record_level_meter(parent, x, 72, color,
-                                         color == CYBER_YELLOW_GREEN ? 234 : 216);
+                                         x < 100 ? 234 : 216);
     if (x < 100)
         s_record_left_level = level;
     else
@@ -261,6 +338,8 @@ static void record_db_update_timer(lv_timer_t *timer)
     (void)timer;
     if (!s_record_page_active)
         return;
+
+    record_activity_update();
 
     if (s_record_cache_size != NULL)
     {
@@ -275,7 +354,7 @@ static void record_db_update_timer(lv_timer_t *timer)
         char storage_text[32];
         uint64_t total_bytes = 0U;
         uint64_t free_bytes = 0U;
-        if (esp_vfs_fat_info("/sdcard", &total_bytes, &free_bytes) == ESP_OK)
+        if (esp_vfs_fat_info(FACTORY_UI_STORAGE_ROOT, &total_bytes, &free_bytes) == ESP_OK)
         {
             const double free_gb = (double)free_bytes /
                                    (1024.0 * 1024.0 * 1024.0);
@@ -302,7 +381,7 @@ static void record_db_update_timer(lv_timer_t *timer)
                                                                                             : "RECORD");
     if (s_record_play_text != NULL)
         lv_label_set_text(s_record_play_text,
-                          (music_audio_is_playing() || record_audio_is_playing()) ? "PLAYING" : "PLAY");
+                          (record_file_is_playing() || record_audio_is_playing()) ? "PLAYING" : "PLAY");
     record_waveform_update();
     if (s_record_left_db == NULL || s_record_right_db == NULL ||
         record_audio_is_recording())
@@ -410,7 +489,7 @@ static void record_scan_directory(void)
     while ((entry = readdir(directory)) != NULL &&
            s_record_list.count < RECORD_FILE_LIMIT)
     {
-        if (entry->d_type == DT_DIR || entry->d_name[0] == '.' ||
+        if (entry->d_name[0] == '.' || page_ui_entry_is_directory(RECORD_DIRECTORY, entry->d_name) ||
             !record_file_supported(entry->d_name))
             continue;
         const size_t name_length = strlen(entry->d_name);
@@ -509,9 +588,17 @@ static void record_list_play_cb(lv_event_t *event)
         (music_audio_is_playing() || music_audio_is_paused()))
     {
         music_audio_stop();
+        record_activity_finish();
         return;
     }
-    (void)music_audio_play(path);
+    record_activity_update();
+    if (s_record_activity != RecordActivity::file_playback &&
+        !record_activity_begin(RecordActivity::file_playback))
+        return;
+    // File playback uses the same decoder, so remember the background position.
+    s_background_music_replaced = true;
+    if (!music_audio_play(path))
+        record_activity_finish();
 }
 
 static void record_list_delete_cb(lv_event_t *event)
@@ -524,7 +611,10 @@ static void record_list_delete_cb(lv_event_t *event)
 
     char current[192];
     if (music_audio_current_path(current, sizeof(current)) && strcmp(current, path) == 0)
+    {
         music_audio_stop();
+        record_activity_finish();
+    }
     if (remove(path) == 0)
     {
         record_scan_directory();
@@ -557,7 +647,7 @@ static void record_file_row_cache_create(lv_obj_t *parent, size_t slot)
     lv_obj_set_pos(file_name, 50, 11);
 
     lv_obj_t *file_duration = page_ui_label(row, "--:--",
-                                            &lv_font_ShareTechMono1_16, CYBER_CYAN);
+                                            &lv_font_ShareTechMono1_16, CYBER_GREEN);
     lv_obj_set_width(file_duration, 64);
     lv_obj_set_style_text_align(file_duration, LV_TEXT_ALIGN_RIGHT, 0);
     lv_obj_set_pos(file_duration, 398, 11);
@@ -594,15 +684,21 @@ static void record_play_latest_cb(lv_event_t *event)
     if (record_audio_is_playing())
     {
         (void)record_audio_stop_cached_playback();
+        record_activity_update();
         if (s_record_play_text != NULL)
             lv_label_set_text(s_record_play_text, "PLAY");
         return;
     }
+    record_activity_update();
+    if (!record_activity_begin(RecordActivity::cache_playback))
+        return;
     if (record_audio_play_cached())
     {
         if (s_record_play_text != NULL)
             lv_label_set_text(s_record_play_text, "PLAYING");
     }
+    else
+        record_activity_finish();
 }
 
 static void record_save_clicked_cb(lv_event_t *event)
@@ -622,6 +718,7 @@ static void record_record_clicked_cb(lv_event_t *event)
     {
         if (record_audio_stop())
         {
+            record_activity_finish();
             if (s_record_button_label != NULL)
                 lv_label_set_text(s_record_button_label, LV_SYMBOL_AUDIO);
             if (s_record_record_text != NULL)
@@ -633,6 +730,9 @@ static void record_record_clicked_cb(lv_event_t *event)
         }
         return;
     }
+    record_activity_update();
+    if (!record_activity_begin(RecordActivity::recording))
+        return;
     if (record_audio_start())
     {
         if (s_record_button_label != NULL)
@@ -642,16 +742,17 @@ static void record_record_clicked_cb(lv_event_t *event)
         if (s_record_pause_button_label != NULL)
             lv_label_set_text(s_record_pause_button_label, LV_SYMBOL_PAUSE);
     }
+    else
+        record_activity_finish();
 }
 
 static void record_page_create(Page *page)
 {
-    lv_obj_set_style_bg_color(page->root, lv_color_hex(CYBER_BG), 0);
-    lv_obj_set_style_pad_all(page->root, 0, 0);
+    page_ui_setup(page, "RECORD");
     lv_obj_set_scrollbar_mode(page->root, LV_SCROLLBAR_MODE_OFF);
 
-    lv_obj_t *wave = record_panel(page->root, RECORD_SIDE_MARGIN, 58,
-                                  RECORD_CONTENT_WIDTH, 220);
+    lv_obj_t *wave = record_panel(page->root, RECORD_SIDE_MARGIN, PAGE_UI_CONTENT_Y,
+                                  RECORD_CONTENT_WIDTH, 180, CYBER_YELLOW_GREEN);
     lv_obj_t *caption = page_ui_label(wave, "PCM INPUT // DUAL CHANNEL",
                                       &lv_font_ShareTechMono1_16, CYBER_MUTED);
     lv_obj_set_pos(caption, 18, 13);
@@ -661,34 +762,32 @@ static void record_page_create(Page *page)
     lv_obj_set_style_text_align(format, LV_TEXT_ALIGN_RIGHT, 0);
     lv_obj_set_pos(format, RECORD_CONTENT_WIDTH - 268, 13);
 
-    record_microphone_header(wave, 18, "MIC 1 // LEFT", "-18.4 DB", CYBER_YELLOW_GREEN);
-    record_microphone_header(wave, 350, "MIC 2 // RIGHT", "-21.7 DB", CYBER_CYAN);
-    record_waveform_channel(wave, 174, 153, CYBER_YELLOW_GREEN, CYBER_CYAN,
-                            CYBER_MAGENTA, 2U);
-    page_ui_add_top_left_bottom_right_brackets(wave, RECORD_CONTENT_WIDTH, 220, CYBER_YELLOW_GREEN, 0);
+    record_microphone_header(wave, 18, "MIC 1 // LEFT", "-18.4 DB", CYBER_GREEN);
+    record_microphone_header(wave, 350, "MIC 2 // RIGHT", "-21.7 DB", CYBER_MAGENTA);
+    record_waveform_channel(wave, 174, 133, CYBER_MAGENTA);
 
     s_record_elapsed = page_ui_label(page->root, "00:00:00",
                                      &lv_font_ShareTechMono1_32, CYBER_TEXT);
     lv_obj_set_width(s_record_elapsed, 200);
     lv_obj_set_style_text_align(s_record_elapsed, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_pos(s_record_elapsed, 260, 329);
+    lv_obj_set_pos(s_record_elapsed, 260, 325);
     s_record_cache_size = page_ui_label(page->root, "0.00 MB",
                                         &lv_font_ShareTechMono1_16, CYBER_MUTED);
     lv_obj_set_width(s_record_cache_size, 110);
-    lv_obj_set_pos(s_record_cache_size, RECORD_SIDE_MARGIN, 340);
+    lv_obj_set_pos(s_record_cache_size, RECORD_SIDE_MARGIN, 336);
     s_record_volume_text = page_ui_label(page->root, "VOL 0%",
                                          &lv_font_ShareTechMono1_16, CYBER_MUTED);
-    lv_obj_set_pos(s_record_volume_text, RECORD_SIDE_MARGIN + 120, 340);
+    lv_obj_set_pos(s_record_volume_text, RECORD_SIDE_MARGIN + 120, 336);
     record_volume_sync_text();
     s_record_storage = page_ui_label(page->root, "SD // -- FREE",
-                                     &lv_font_ShareTechMono1_16, CYBER_CYAN);
+                                     &lv_font_ShareTechMono1_16, CYBER_GREEN);
     lv_obj_set_width(s_record_storage, 190);
     lv_obj_set_style_text_align(s_record_storage, LV_TEXT_ALIGN_RIGHT, 0);
-    lv_obj_set_pos(s_record_storage, RECORD_SCREEN_WIDTH - RECORD_SIDE_MARGIN - 190, 340);
+    lv_obj_set_pos(s_record_storage, RECORD_SCREEN_WIDTH - RECORD_SIDE_MARGIN - 190, 336);
 
     lv_obj_t *controls = lv_obj_create(page->root);
     lv_obj_set_size(controls, 600, 102);
-    lv_obj_set_pos(controls, 60, 374);
+    lv_obj_set_pos(controls, 60, 370);
     lv_obj_set_style_bg_opa(controls, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(controls, 0, 0);
     lv_obj_set_style_pad_all(controls, 0, 0);
@@ -711,10 +810,10 @@ static void record_page_create(Page *page)
     s_record_record_text = record_control_label(controls, "RECORD", 96, 108, CYBER_YELLOW_GREEN);
     record_control_label(controls, "PAUSE", 196, 108, CYBER_YELLOW_GREEN);
     s_record_play_text = record_control_label(controls, "PLAY", 296, 108, CYBER_MAGENTA);
-    record_control_label(controls, "SAVE", 396, 108, CYBER_CYAN);
+    record_control_label(controls, "SAVE", 396, 108, CYBER_GREEN);
 
     lv_obj_t *list = record_panel(page->root, RECORD_SIDE_MARGIN,
-                                  RECORD_SCREEN_HEIGHT - 28 - 188,
+                                  RECORD_SCREEN_HEIGHT - RECORD_BOTTOM_MARGIN - 188,
                                   RECORD_CONTENT_WIDTH, 188);
     lv_obj_t *list_title = page_ui_label(list, "Recordings",
                                          &lv_font_ShareTechMono1_20, CYBER_TEXT);
@@ -770,6 +869,9 @@ static void record_page_destroy(Page *page)
 
     /* Stop any recorder/cache playback before the page-owned UI disappears. */
     record_audio_clear_cache();
+    if (s_record_activity == RecordActivity::file_playback)
+        music_audio_stop();
+    record_activity_finish();
     (void)record_audio_disable_capture();
 
     if (s_record_db_timer != NULL)

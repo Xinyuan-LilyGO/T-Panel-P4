@@ -18,6 +18,7 @@
 #include <pdl/core/status.hpp>
 
 #include "lvgl_init.hpp"
+#include "status_bar.h"
 #include "ui.h"
 
 namespace factory::ui
@@ -198,6 +199,7 @@ namespace factory::ui
         // Match the external UI handler's lock before taking LVGL's own lock.
         // This also drains status-provider reads before device teardown.
         ui_lock();
+        status_bar_set_monitor_paused(true);
         lv_lock();
         // The touch controller is destroyed immediately after this function
         // returns. Stop LVGL's input timer while holding the LVGL lock so no
@@ -307,6 +309,7 @@ namespace factory::ui
             // normal timer-driven refreshes.
             // 使当前活动屏幕的整个区域失效，触发重绘
             lv_obj_invalidate(lv_screen_active());
+            status_bar_set_monitor_paused(false);
             ESP_LOGI(kTag, "LVGL display binding restored after wake");
         }
         lv_unlock();

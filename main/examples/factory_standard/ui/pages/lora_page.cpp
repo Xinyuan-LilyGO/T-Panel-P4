@@ -9,14 +9,20 @@
 #define LORA_W 720
 #define LORA_H 720
 #define LORA_MARGIN 28
-#define LORA_CONTENT_Y 58
-#define LORA_BOTTOM_MARGIN 28
-#define LORA_DIALOG_HEIGHT (LORA_H - LORA_CONTENT_Y - LORA_BOTTOM_MARGIN)
-#define LORA_INPUT_Y 574
-#define LORA_MODE_Y 648
+#define LORA_CONTENT_Y PAGE_UI_CONTENT_Y
+#define LORA_BOTTOM_MARGIN PAGE_UI_BOTTOM_MARGIN
+#define LORA_BRACKET_OUTSET 6
+#define LORA_DIALOG_HEIGHT (LORA_H - LORA_CONTENT_Y - LORA_BOTTOM_MARGIN - LORA_BRACKET_OUTSET)
+#define LORA_MODE_HEIGHT 44
+#define LORA_MODE_Y (LORA_H - LORA_BOTTOM_MARGIN - LORA_MODE_HEIGHT)
 #define LORA_INPUT_HEIGHT 56
+#define LORA_INPUT_WIDTH 500
+#define LORA_MODE_GAP 8
+#define LORA_MODE_WIDTH ((LORA_INPUT_WIDTH - LORA_MODE_GAP) / 2)
+#define LORA_INPUT_Y (LORA_MODE_Y - 18 - LORA_INPUT_HEIGHT)
+#define LORA_CHAT_HEIGHT (LORA_INPUT_Y - 16 - LORA_CONTENT_Y)
 #define LORA_KEYBOARD_HEIGHT (LORA_H / 2)
-#define LORA_KEYBOARD_INPUT_Y (LORA_H - LORA_KEYBOARD_HEIGHT - LORA_INPUT_HEIGHT - 12)
+#define LORA_KEYBOARD_INPUT_Y (LORA_H - LORA_BOTTOM_MARGIN - LORA_KEYBOARD_HEIGHT - LORA_INPUT_HEIGHT - 12)
 
 static constexpr uint32_t LORA_DEFAULT_TIMED_INTERVAL_INDEX = 1U;
 
@@ -47,6 +53,13 @@ typedef struct
 
 static lora_page_ui_t s_lora_ui;
 
+static void lora_gesture_passthrough(lv_obj_t *object)
+{
+    lv_obj_remove_flag(object, static_cast<lv_obj_flag_t>(LV_OBJ_FLAG_CLICKABLE |
+                                                         LV_OBJ_FLAG_SCROLLABLE));
+    lv_obj_add_flag(object, LV_OBJ_FLAG_GESTURE_BUBBLE);
+}
+
 static void lora_style_panel(lv_obj_t *object, uint32_t color, uint32_t border,
                              lv_coord_t radius)
 {
@@ -72,6 +85,7 @@ static lv_obj_t *lora_text(lv_obj_t *parent, const char *value,
     lv_label_set_text(label, value);
     lv_obj_set_style_text_font(label, font, 0);
     lv_obj_set_style_text_color(label, lv_color_hex(color), 0);
+    lora_gesture_passthrough(label);
     return label;
 }
 
@@ -136,6 +150,7 @@ static void lora_add_message(bool tx, const char *message, const char *time,
     lv_obj_set_pos(bubble, bubble_x, row_y);
     lora_style_panel(bubble, tx ? 0x18252D : 0x11231F,
                      tx ? CYBER_MAGENTA : CYBER_GREEN, 2);
+    lora_gesture_passthrough(bubble);
     lv_obj_set_style_border_width(bubble, 1, 0);
     char header[64];
     snprintf(header, sizeof(header), "%s   %s%s", tx ? "TX / LOCAL" : "RX / NODE-02",
@@ -167,9 +182,12 @@ static void lora_mode_refresh(void)
         if (button == NULL)
             continue;
         const bool active = s_lora_ui.mode == modes[i];
-        lv_obj_set_style_bg_color(button, lv_color_hex(active ? CYBER_CYAN : CYBER_PANEL), 0);
+        if (active)
+            lv_obj_add_state(button, LV_STATE_CHECKED);
+        else
+            lv_obj_remove_state(button, LV_STATE_CHECKED);
         lv_obj_set_style_text_color(lv_obj_get_child(button, 0),
-                                    lv_color_hex(active ? CYBER_BG : CYBER_MUTED), 0);
+                                    lv_color_hex(active ? CYBER_YELLOW_GREEN : CYBER_MUTED), 0);
         lv_label_set_text(lv_obj_get_child(button, 0), names[i]);
     }
     if (s_lora_ui.input != NULL)
@@ -442,99 +460,76 @@ static void lora_page_create(Page *page)
     memset(&s_lora_ui, 0, sizeof(s_lora_ui));
     s_lora_ui.root = page->root;
     s_lora_ui.mode = LORA_MODE_MANUAL;
-    lv_obj_set_style_bg_color(page->root, lv_color_hex(CYBER_BG), 0);
-    lv_obj_set_style_pad_all(page->root, 0, 0);
+    page_ui_setup(page, "LORA");
     lv_obj_clear_flag(page->root, LV_OBJ_FLAG_SCROLLABLE);
 
     s_lora_ui.chat = lv_obj_create(page->root);
-    lv_obj_set_size(s_lora_ui.chat, 664, 500);
+    lv_obj_set_size(s_lora_ui.chat, 664, LORA_CHAT_HEIGHT);
     lv_obj_set_pos(s_lora_ui.chat, LORA_MARGIN, LORA_CONTENT_Y);
-    lora_style_panel(s_lora_ui.chat, CYBER_PANEL, CYBER_CYAN, 0);
-    lv_obj_set_style_border_width(s_lora_ui.chat, 0, 0);
-    lv_obj_set_style_shadow_color(s_lora_ui.chat, lv_color_hex(CYBER_CYAN), 0);
-    lv_obj_set_style_shadow_width(s_lora_ui.chat, 12, 0);
-    lv_obj_set_style_shadow_opa(s_lora_ui.chat, LV_OPA_20, 0);
-    page_ui_add_corner_brackets(s_lora_ui.chat, 0, 0, 664, 500,
-                                CYBER_YELLOW, 6);
+    page_ui_apply_card_style(s_lora_ui.chat, CYBER_YELLOW);
+    lv_obj_set_style_pad_all(s_lora_ui.chat, 0, 0);
+    lora_gesture_passthrough(s_lora_ui.chat);
 
     s_lora_ui.status = lora_text(s_lora_ui.chat, "LORA // INITIALIZING",
-                                 &lv_font_ShareTechMono1_16, CYBER_CYAN);
+                                 &lv_font_ShareTechMono1_16, CYBER_GREEN);
     lv_obj_set_pos(s_lora_ui.status, 18, 12);
     s_lora_ui.meter = lora_text(s_lora_ui.chat, "868.000 MHz   READY",
                                 &lv_font_ShareTechMono1_16, CYBER_YELLOW);
     lv_obj_align(s_lora_ui.meter, LV_ALIGN_TOP_RIGHT, -18, 12);
 
     s_lora_ui.input = lv_textarea_create(page->root);
-    lv_obj_set_size(s_lora_ui.input, 500, LORA_INPUT_HEIGHT);
+    lv_obj_set_size(s_lora_ui.input, LORA_INPUT_WIDTH, LORA_INPUT_HEIGHT);
     lv_obj_set_pos(s_lora_ui.input, LORA_MARGIN, LORA_INPUT_Y);
     lv_textarea_set_one_line(s_lora_ui.input, true);
     lv_textarea_set_placeholder_text(s_lora_ui.input, "TYPE MESSAGE...");
-    lv_obj_set_style_bg_color(s_lora_ui.input, lv_color_hex(CYBER_PANEL), 0);
+    page_ui_apply_card_style(s_lora_ui.input);
     lv_obj_set_style_text_color(s_lora_ui.input, lv_color_hex(CYBER_TEXT), 0);
     lv_obj_set_style_text_font(s_lora_ui.input, &lv_font_ShareTechMono1_20, 0);
-    lv_obj_set_style_border_color(s_lora_ui.input, lv_color_hex(CYBER_MAGENTA), 0);
-    lv_obj_set_style_border_width(s_lora_ui.input, 1, 0);
-    lv_obj_set_style_radius(s_lora_ui.input, 0, 0);
     lv_obj_add_event_cb(s_lora_ui.input, lora_input_cb, LV_EVENT_ALL, NULL);
 
     s_lora_ui.send = page_ui_button(page->root, LV_SYMBOL_UP, "SEND", 120,
                                     LORA_INPUT_HEIGHT,
                                     lora_send_cb, NULL);
     lv_obj_set_pos(s_lora_ui.send, 572, LORA_INPUT_Y);
-    lora_style_button(s_lora_ui.send, CYBER_MAGENTA, CYBER_MAGENTA);
+    lora_style_button(s_lora_ui.send, CYBER_PANEL, UI_ERROR);
+    lv_obj_set_style_border_width(s_lora_ui.send, 2, 0);
+    lv_obj_set_style_bg_color(s_lora_ui.send, lv_color_hex(UI_ERROR), LV_STATE_PRESSED);
     lv_obj_set_height(s_lora_ui.send, lv_obj_get_height(s_lora_ui.input));
-    lv_obj_set_style_text_color(lv_obj_get_child(s_lora_ui.send, 0), lv_color_hex(CYBER_BG), 0);
+    lv_obj_set_style_text_color(lv_obj_get_child(s_lora_ui.send, 0), lv_color_hex(UI_ERROR), 0);
 
     const char *mode_names[] = {"TIMED SEND", "RECEIVE"};
     const lora_mode_t modes[] = {LORA_MODE_TIMED, LORA_MODE_RECEIVE};
     for (int i = 0; i < 2; ++i)
     {
         s_lora_ui.mode_buttons[i] = page_ui_button(page->root, NULL, mode_names[i],
-                                                   180, 44, lora_mode_cb,
+                                                   LORA_MODE_WIDTH, LORA_MODE_HEIGHT, lora_mode_cb,
                                                    (void *)(uintptr_t)modes[i]);
-        lv_obj_set_pos(s_lora_ui.mode_buttons[i], LORA_MARGIN + i * 188, LORA_MODE_Y);
-        lora_style_button(s_lora_ui.mode_buttons[i], CYBER_PANEL, CYBER_CYAN);
+        lv_obj_set_pos(s_lora_ui.mode_buttons[i],
+                       LORA_MARGIN + i * (LORA_MODE_WIDTH + LORA_MODE_GAP), LORA_MODE_Y);
+        page_ui_apply_card_style(s_lora_ui.mode_buttons[i]);
         lv_obj_set_style_text_font(lv_obj_get_child(s_lora_ui.mode_buttons[i], 0),
                                    &lv_font_ShareTechMono1_16, 0);
     }
-    lv_obj_t *settings = page_ui_button(page->root, LV_SYMBOL_SETTINGS, NULL, 120, 44,
+    lv_obj_t *settings = page_ui_button(page->root, LV_SYMBOL_SETTINGS, NULL, 120, LORA_MODE_HEIGHT,
                                         lora_settings_open_cb, NULL);
     lv_obj_set_pos(settings, 572, LORA_MODE_Y);
     lora_style_button(settings, CYBER_PANEL, CYBER_YELLOW);
+    lv_obj_set_style_border_width(settings, 2, 0);
     lv_obj_set_style_text_color(lv_obj_get_child(settings, 0), lv_color_hex(CYBER_YELLOW), 0);
     lora_mode_refresh();
 
     s_lora_ui.keyboard = lv_keyboard_create(page->root);
-    const lv_style_selector_t keyboard_pressed = static_cast<lv_style_selector_t>(
-        static_cast<uint32_t>(LV_PART_ITEMS) |
-        static_cast<uint32_t>(LV_STATE_PRESSED));
     lv_obj_set_size(s_lora_ui.keyboard, LORA_W, LORA_KEYBOARD_HEIGHT);
-    lv_obj_align(s_lora_ui.keyboard, LV_ALIGN_BOTTOM_MID, 0, 0);
-    lv_obj_set_style_bg_color(s_lora_ui.keyboard, lv_color_hex(CYBER_BG), LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(s_lora_ui.keyboard, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_set_style_border_color(s_lora_ui.keyboard, lv_color_hex(CYBER_CYAN), LV_PART_MAIN);
-    lv_obj_set_style_border_width(s_lora_ui.keyboard, 1, LV_PART_MAIN);
-    lv_obj_set_style_radius(s_lora_ui.keyboard, 0, LV_PART_MAIN);
-    lv_obj_set_style_bg_color(s_lora_ui.keyboard, lv_color_hex(CYBER_PANEL), LV_PART_ITEMS);
-    lv_obj_set_style_text_color(s_lora_ui.keyboard, lv_color_hex(CYBER_TEXT), LV_PART_ITEMS);
-    lv_obj_set_style_text_font(s_lora_ui.keyboard, &lv_font_ShareTechMono1_16, LV_PART_ITEMS);
-    lv_obj_set_style_border_width(s_lora_ui.keyboard, 0, LV_PART_ITEMS);
-    lv_obj_set_style_radius(s_lora_ui.keyboard, 0, LV_PART_ITEMS);
-    lv_obj_set_style_bg_color(s_lora_ui.keyboard, lv_color_hex(CYBER_MAGENTA),
-                              keyboard_pressed);
-    lv_obj_set_style_bg_opa(s_lora_ui.keyboard, LV_OPA_40,
-                            keyboard_pressed);
+    lv_obj_align(s_lora_ui.keyboard, LV_ALIGN_BOTTOM_MID, 0, -PAGE_UI_BOTTOM_MARGIN);
+    page_ui_apply_keyboard_style(s_lora_ui.keyboard);
     lv_obj_add_flag(s_lora_ui.keyboard, LV_OBJ_FLAG_HIDDEN);
 
     s_lora_ui.settings_panel = lv_obj_create(page->root);
     lv_obj_set_size(s_lora_ui.settings_panel, 664, LORA_DIALOG_HEIGHT);
     lv_obj_set_pos(s_lora_ui.settings_panel, LORA_MARGIN, LORA_CONTENT_Y);
-    lora_style_panel(s_lora_ui.settings_panel, CYBER_PANEL, CYBER_YELLOW, 0);
-    lv_obj_set_style_border_width(s_lora_ui.settings_panel, 0, 0);
-    lv_obj_set_style_radius(s_lora_ui.settings_panel, 0, 0);
-    page_ui_add_top_left_bottom_right_brackets(s_lora_ui.settings_panel, 664,
-                                               LORA_DIALOG_HEIGHT,
-                                               CYBER_YELLOW, 6);
+    page_ui_apply_card_style(s_lora_ui.settings_panel, CYBER_YELLOW);
+    lv_obj_set_style_pad_all(s_lora_ui.settings_panel, 0, 0);
+    lv_obj_remove_flag(s_lora_ui.settings_panel, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(s_lora_ui.settings_panel, LV_OBJ_FLAG_HIDDEN);
     lv_obj_t *heading = lora_text(s_lora_ui.settings_panel, "RADIO CONFIG", &lv_font_ShareTechMono1_24,
                                   CYBER_YELLOW);

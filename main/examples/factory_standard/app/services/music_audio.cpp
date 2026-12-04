@@ -115,6 +115,11 @@ extern "C" bool music_audio_play(const char *path)
     playback_config.allow_resample = true;
     // 设置拒绝未知格式
     playback_config.reject_unknown_format = true;
+    // Recordings retain both microphones on disk; correct their opposite polarity on playback.
+    // Normal music tracks keep their original stereo output.
+    constexpr char record_directory[] = "/sdcard/record/";
+    playback_config.difference_mono = path != nullptr &&
+        std::strncmp(path, record_directory, sizeof(record_directory) - 1U) == 0;
     s_board->resetMusicStatistics();
     const esp_err_t result = s_board->playMusicFile(path, playback_config);
     s_last_error_name = esp_err_to_name(result);

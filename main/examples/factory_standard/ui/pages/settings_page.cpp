@@ -5,10 +5,12 @@
 #include <cstdio>
 #include <string.h>
 #include <atomic>
+#include <initializer_list>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
 #include <app/services/bluetooth_control.h>
+#include <app/services/set_control.hpp>
 #include <app/services/wifi_control.h>
 
 typedef enum
@@ -16,6 +18,7 @@ typedef enum
     SETTINGS_ACTION_NONE,
     SETTINGS_ACTION_SD_MSC,
     SETTINGS_ACTION_SHIP,
+    SETTINGS_ACTION_SLEEP_MODE,
     SETTINGS_ACTION_DEEP_SLEEP,
     SETTINGS_ACTION_LIGHT_SLEEP,
     SETTINGS_ACTION_CHECK,
@@ -30,7 +33,10 @@ static lv_obj_t *s_bluetooth_status;
 static lv_timer_t *s_bluetooth_status_timer;
 static lv_obj_t *s_bluetooth_info_names[5];
 static lv_obj_t *s_bluetooth_info_values[5];
-static lv_obj_t *s_bluetooth_info_lines[5];
+static lv_obj_t *s_radio_visual[2];
+static lv_obj_t *s_radio_icon[2];
+static lv_obj_t *s_wifi_network;
+static lv_obj_t *s_wifi_note;
 static lv_obj_t *s_settings_popup_message;
 static lv_obj_t *s_settings_popup_yes;
 static lv_obj_t *s_settings_popup_no;
@@ -40,15 +46,44 @@ static lv_obj_t *s_brightness_slider;
 static lv_obj_t *s_brightness_value;
 static lv_timer_t *s_monitor_timer;
 static lv_obj_t *s_monitor_scroll;
-static lv_obj_t *s_monitor_lines[12];
+static lv_obj_t *s_monitor_dashboard;
 static lv_obj_t *s_monitor_names[12];
 static lv_obj_t *s_monitor_values[12];
+static lv_obj_t *s_monitor_details;
+static lv_obj_t *s_monitor_details_button;
+static lv_obj_t *s_monitor_gauge;
+static lv_obj_t *s_monitor_percent;
+static lv_obj_t *s_monitor_state;
+static lv_obj_t *s_monitor_stage;
+static lv_obj_t *s_monitor_source;
+static lv_obj_t *s_monitor_source_voltage;
+static lv_obj_t *s_monitor_flow;
+static lv_obj_t *s_monitor_metrics[3];
+static lv_obj_t *s_monitor_health;
+static const char *const kPowerFields[] = {
+    "BATTERY", "BAT VOLTAGE", "BAT CURRENT", "BAT POWER", "VBUS VOLTAGE",
+    "VBUS PRESENT", "BAT PRESENT", "DIRECTION", "CHARGE STATE",
+    "THERMAL LIMIT", "INPUT LIMIT", "FAULT"};
 static lv_obj_t *s_charger_toggle;
 static lv_obj_t *s_check_lines[8];
 static lv_obj_t *s_check_names[8];
 static lv_obj_t *s_check_values[8];
-static lv_obj_t *s_sd_info_names[8];
-static lv_obj_t *s_sd_info_values[8];
+static const char *const kSdFields[] = {
+    "TYPE", "NAME", "CAPACITY", "SECTOR SIZE", "BUS WIDTH", "FREQUENCY", "ACCESS"};
+static lv_obj_t *s_sd_content;
+static lv_obj_t *s_sd_dashboard;
+static lv_obj_t *s_sd_details;
+static lv_obj_t *s_sd_details_button;
+static lv_obj_t *s_sd_info_values[7];
+static lv_obj_t *s_sd_card_outline;
+static lv_obj_t *s_sd_capacity;
+static lv_obj_t *s_sd_name;
+static lv_obj_t *s_sd_type;
+static lv_obj_t *s_sd_target;
+static lv_obj_t *s_sd_flow;
+static lv_obj_t *s_sd_access;
+static lv_obj_t *s_sd_note;
+static lv_obj_t *s_sd_error;
 static lv_obj_t *s_sd_msc_toggle;
 static settings_action_t s_settings_action;
 static lv_obj_t *s_wifi_toggle;
@@ -60,6 +95,16 @@ static lv_obj_t *s_wifi_password;
 static lv_obj_t *s_wifi_keyboard;
 static lv_obj_t *s_wifi_results;
 static lv_obj_t *s_wifi_close;
+static lv_timer_t *s_overview_timer;
+static lv_obj_t *s_overview_wifi;
+static lv_obj_t *s_overview_wifi_state;
+static lv_obj_t *s_overview_bluetooth;
+static lv_obj_t *s_overview_bluetooth_icon;
+static lv_obj_t *s_overview_bluetooth_state;
+static lv_obj_t *s_overview_battery;
+static lv_obj_t *s_overview_power;
+static lv_obj_t *s_overview_msc;
+static constexpr uint32_t kSettingsMuted = 0x96909F;
 static constexpr std::uint8_t kShipUiCount = 7U;
 static constexpr std::uint8_t kFlowUiCapacity = 10U;
 static constexpr std::uint8_t kShipUiStepIds[kShipUiCount] = {1U, 2U, 4U, 5U, 6U, 3U, 9U};
@@ -81,8 +126,49 @@ static std::atomic<int> s_wifi_scan_result;
 static std::atomic<bool> s_wifi_scan_running;
 static lv_timer_t *s_wifi_scan_timer;
 static constexpr std::size_t kCheckUiCount = 8U;
-static lv_obj_t *settings_wifi_result_button(const char *ssid, lv_coord_t y);
+static lv_obj_t *settings_wifi_result_button(const char *ssid, const char *signal, lv_coord_t y);
 static void settings_bluetooth_info_refresh(void);
+static void settings_wifi_status_refresh(lv_timer_t *timer);
+
+static void settings_overview_refresh(lv_timer_t *)
+{
+    char status[96]{};
+    const bool wifi_enabled = wifi_control_is_enabled();
+    lv_label_set_text(s_overview_wifi_state, wifi_enabled ? "ON" : "OFF");
+    const char *network = wifi_enabled ? "NOT CONNECTED" : "DISABLED";
+    if (wifi_enabled && wifi_control_get_status(status, sizeof(status)) == ESP_OK)
+    {
+        const char *ssid = strstr(status, "CONNECTED // ");
+        if (ssid != NULL && strstr(status, "DISCONNECTED") == NULL)
+            network = ssid + strlen("CONNECTED // ");
+        else if (strstr(status, "DISCONNECTED") == NULL && strstr(status, "CONNECTED") != NULL)
+            network = "CONNECTED";
+    }
+    lv_label_set_text(s_overview_wifi, network);
+    const bool bluetooth_enabled = bluetooth_control_is_enabled();
+    lv_obj_set_style_text_opa(s_overview_bluetooth_icon, bluetooth_enabled ? LV_OPA_COVER : 21, 0);
+    lv_label_set_text(s_overview_bluetooth_state, bluetooth_enabled ? "ON" : "OFF");
+    lv_label_set_text(s_overview_bluetooth, !bluetooth_enabled ? "DISABLED" :
+                      bluetooth_control_scan_is_active() ?
+                          (bluetooth_control_is_connected() ? "CONNECTED / SCAN" : "SCANNING") :
+                      bluetooth_control_is_connected() ? "CONNECTED" : "ENABLED");
+    lv_label_set_text(s_overview_msc, settings_control_is_sd_msc_enabled() ? "ON" : "OFF");
+
+    char power[512]{};
+    lv_label_set_text(s_overview_battery, "--%");
+    lv_label_set_text(s_overview_power, "UNAVAILABLE");
+    if (settings_control_read_power(power, sizeof(power)) != ESP_OK)
+        return;
+    const char *battery = strncmp(power, "BATTERY\t", 8) == 0 ? power + 8 : NULL;
+    unsigned percent = 0;
+    if (battery != NULL && std::sscanf(battery, "%u%%", &percent) == 1 && percent <= 100U)
+        lv_label_set_text_fmt(s_overview_battery, "%u%%", percent);
+    const char *vbus = strstr(power, "\nVBUS PRESENT\t");
+    if (vbus != NULL)
+        lv_label_set_text(s_overview_power,
+                          strncmp(vbus + strlen("\nVBUS PRESENT\t"), "YES", 3) == 0
+                              ? "USB POWER" : "BATTERY POWER");
+}
 
 static void settings_wifi_scan_worker(void *)
 {
@@ -98,20 +184,21 @@ static void settings_wifi_scan_refresh(lv_timer_t *timer)
         return;
     s_wifi_scan_running.store(false);
     lv_timer_pause(s_wifi_scan_timer);
+    if (s_settings_popup == NULL || lv_obj_has_flag(s_settings_popup, LV_OBJ_FLAG_HIDDEN) ||
+        lv_obj_has_flag(s_wifi_status, LV_OBJ_FLAG_HIDDEN))
+        return;
     lv_obj_clear_state(s_wifi_toggle, LV_STATE_DISABLED);
     lv_obj_clear_state(s_wifi_scan, LV_STATE_DISABLED);
     lv_obj_clear_state(s_wifi_connect, LV_STATE_DISABLED);
-    char status_text[96];
-    if (wifi_control_get_status(status_text, sizeof(status_text)) == ESP_OK)
-        lv_label_set_text(s_wifi_status, status_text);
+    settings_wifi_status_refresh(NULL);
     const esp_err_t result = static_cast<esp_err_t>(s_wifi_scan_result.load());
     if (result != ESP_OK)
     {
-        lv_label_set_text_fmt(s_settings_popup_message, "WIFI SCAN FAILED\n%s",
+        lv_label_set_text_fmt(s_wifi_note, "SCAN FAILED: %s",
                               esp_err_to_name(result));
         return;
     }
-    lv_label_set_text(s_settings_popup_message, "SELECT A NETWORK TO CONNECT");
+    lv_label_set_text(s_wifi_note, "SELECT A NETWORK TO CONNECT");
     lv_obj_clear_flag(s_wifi_results, LV_OBJ_FLAG_HIDDEN);
     lv_obj_clean(s_wifi_results);
     lv_obj_scroll_to_y(s_wifi_results, 0, LV_ANIM_OFF);
@@ -128,18 +215,21 @@ static void settings_wifi_scan_refresh(lv_timer_t *timer)
         size_t length = (size_t)(details - line);
         while (length > 0U && (line[length - 1] == '\r' || line[length - 1] == ' '))
             --length;
-        if (length > 0U && length < sizeof(s_wifi_ssids[0]))
+        if (details < end && length > 0U && length < sizeof(s_wifi_ssids[0]))
         {
             memcpy(s_wifi_ssids[s_wifi_ssid_count], line, length);
             s_wifi_ssids[s_wifi_ssid_count][length] = '\0';
-            settings_wifi_result_button(s_wifi_ssids[s_wifi_ssid_count],
-                                        (lv_coord_t)s_wifi_ssid_count * 32);
+            char signal[32]{};
+            const size_t signal_length = static_cast<size_t>(end - details - 1);
+            std::snprintf(signal, sizeof(signal), "%.*s", static_cast<int>(signal_length), details + 1);
+            settings_wifi_result_button(s_wifi_ssids[s_wifi_ssid_count], signal,
+                                        (lv_coord_t)s_wifi_ssid_count * 48);
             ++s_wifi_ssid_count;
         }
         line = *end == '\n' ? end + 1 : end;
     }
     if (s_wifi_ssid_count == 0U)
-        lv_label_set_text(s_settings_popup_message, "NO NETWORKS FOUND");
+        lv_label_set_text(s_wifi_note, "NO NETWORKS FOUND");
 }
 
 static const char *settings_ship_step_name(std::uint8_t step)
@@ -356,13 +446,16 @@ static void settings_wifi_keyboard_event_cb(lv_event_t *event)
     }
     if (s_wifi_password != NULL)
         lv_obj_clear_state(s_wifi_password, LV_STATE_FOCUSED);
-    if (code == LV_EVENT_READY && s_settings_popup_message != NULL)
-        lv_label_set_text(s_settings_popup_message, "PASSWORD READY - PRESS CONNECT");
+    if (code == LV_EVENT_READY && s_wifi_note != NULL)
+        lv_label_set_text(s_wifi_note, "PASSWORD READY - PRESS CONNECT");
 }
 
 static void settings_panel_style(lv_obj_t *panel, uint32_t color)
 {
-    lv_obj_set_style_bg_color(panel, lv_color_hex(color), 0);
+    lv_obj_set_style_bg_color(panel,
+                              color == CYBER_PANEL
+                                  ? page_ui_card_background_color()
+                                  : lv_color_hex(color), 0);
     lv_obj_set_style_bg_opa(panel, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(panel, 0, 0);
     lv_obj_set_style_radius(panel, 0, 0);
@@ -466,44 +559,121 @@ static void settings_popup_close_cb(lv_event_t *event)
         lv_obj_add_flag(s_wifi_keyboard, LV_OBJ_FLAG_HIDDEN);
         lv_keyboard_set_textarea(s_wifi_keyboard, NULL);
     }
+    if (s_overview_timer != NULL)
+    {
+        settings_overview_refresh(NULL);
+        lv_timer_resume(s_overview_timer);
+    }
+}
+
+static void settings_monitor_measurement(lv_obj_t *label, const char *value)
+{
+    const size_t digits = strspn(value, "-0123456789");
+    if (digits > 0U && value[digits] != '\0')
+    {
+        char formatted[48];
+        std::snprintf(formatted, sizeof(formatted), "%.*s %s",
+                      static_cast<int>(digits), value, value + digits);
+        lv_label_set_text(label, formatted);
+    }
+    else
+        lv_label_set_text(label, value);
 }
 
 static void settings_monitor_refresh(void)
 {
-    const auto set_monitor_value = [](size_t index, const char *value) {
-        if (index >= 12U || value == NULL)
-            return;
-
-        lv_label_set_text(s_monitor_values[index], value);
-        const bool negative_number = value[0] == '-';
-        const bool no_value = strcmp(value, "NO") == 0;
-        const uint32_t color = negative_number || no_value
-                                   ? CYBER_MAGENTA
-                                   : CYBER_YELLOW_GREEN;
-        lv_obj_set_style_text_color(s_monitor_values[index], lv_color_hex(color), 0);
-    };
-
-    char power_text[512];
-    if (settings_control_read_power(power_text, sizeof(power_text)) == ESP_OK)
+    char values[12][40];
+    for (auto &value : values)
+        std::snprintf(value, sizeof(value), "--");
+    char power_text[512]{};
+    const bool available = settings_control_read_power(power_text, sizeof(power_text)) == ESP_OK;
+    if (available)
     {
         char *save = NULL;
         char *line = strtok_r(power_text, "\n", &save);
-        size_t index = 0U;
-        while (line != NULL && index < 12U)
+        while (line != NULL)
         {
             char *separator = strchr(line, '\t');
             if (separator != NULL)
             {
                 *separator = '\0';
-                lv_label_set_text(s_monitor_names[index], line);
-                set_monitor_value(index, separator + 1);
+                for (size_t i = 0; i < 12U; ++i)
+                    if (strcmp(line, kPowerFields[i]) == 0)
+                        std::snprintf(values[i], sizeof(values[i]), "%s", separator + 1);
             }
             line = strtok_r(NULL, "\n", &save);
-            ++index;
         }
     }
+    const bool battery_present = strcmp(values[6], "YES") == 0;
+    const bool battery_absent = strcmp(values[6], "NO") == 0;
+    const bool usb = strcmp(values[5], "YES") == 0;
+    const bool battery_source = strcmp(values[5], "NO") == 0 && battery_present;
+    const bool charging = battery_present && strcmp(values[7], "CHARGING") == 0;
+    const bool discharging = battery_present && strcmp(values[7], "DISCHARGING") == 0;
+    const bool fault = strcmp(values[11], "ACTIVE") == 0;
+    const bool thermal = strcmp(values[9], "YES") == 0;
+    const bool limited = strcmp(values[10], "YES") == 0;
+    unsigned percent = 0;
+    const bool valid_percent = battery_present && std::sscanf(values[0], "%u%%", &percent) == 1 && percent <= 100U;
+    const uint32_t accent = fault || (valid_percent && percent <= 15U) ? CYBER_MAGENTA :
+                            thermal || limited ? CYBER_YELLOW : CYBER_YELLOW_GREEN;
+    lv_arc_set_value(s_monitor_gauge, valid_percent ? static_cast<int>(percent) : 0);
+    lv_obj_set_style_arc_color(s_monitor_gauge, lv_color_hex(accent), LV_PART_INDICATOR);
+    if (valid_percent)
+        lv_label_set_text_fmt(s_monitor_percent, "%u%%", percent);
     else
-        set_monitor_value(0U, "UNAVAILABLE");
+        lv_label_set_text(s_monitor_percent, "--%");
+    lv_obj_set_style_text_color(s_monitor_percent, lv_color_hex(accent), 0);
+    const char *state = !available ? "UNAVAILABLE" : battery_absent ? "NO BATTERY" :
+                        !battery_present ? "UNKNOWN" : charging ? "CHARGING" :
+                        discharging ? "DISCHARGING" : strcmp(values[8], "COMPLETE") == 0 ? "FULL" :
+                        strcmp(values[7], "STANDBY") == 0 ? "STANDBY" : "UNKNOWN";
+    lv_label_set_text(s_monitor_state, fault ? "POWER FAULT" : thermal ? "THERMAL LIMIT" :
+                      limited ? "INPUT LIMITED" : state);
+    lv_obj_set_style_text_color(s_monitor_state, lv_color_hex(!available || fault ? CYBER_MAGENTA :
+                                thermal || limited ? CYBER_YELLOW : CYBER_TEXT), 0);
+    if (fault || thermal || limited)
+        lv_label_set_text_fmt(s_monitor_stage, "%s / %s", state, values[8]);
+    else
+        lv_label_set_text(s_monitor_stage, !available ? "WAITING FOR POWER DATA" :
+            battery_absent ? "BATTERY NOT DETECTED" : discharging ? "BATTERY SUPPLY" :
+            strcmp(state, "FULL") == 0 ? "USB SUPPLY / CHARGE COMPLETE" : values[8]);
+    lv_label_set_text(s_monitor_source, usb ? "USB INPUT" : battery_source ? "BATTERY" : "SOURCE UNKNOWN");
+    settings_monitor_measurement(s_monitor_source_voltage, usb ? values[4] : battery_source ? values[1] : "--");
+    lv_label_set_text(s_monitor_flow, usb || battery_source ? LV_SYMBOL_RIGHT "  " LV_SYMBOL_RIGHT : "--");
+    lv_obj_set_style_text_color(s_monitor_flow, lv_color_hex(usb ? CYBER_CYAN : CYBER_YELLOW_GREEN), 0);
+    for (size_t i = 0; i < 3U; ++i)
+        settings_monitor_measurement(s_monitor_metrics[i], battery_present ? values[i + 1] : "--");
+    const bool healthy = strcmp(values[11], "NONE") == 0 && strcmp(values[9], "NO") == 0 &&
+                         strcmp(values[10], "NO") == 0;
+    lv_label_set_text(s_monitor_health, fault ? "FAULT ACTIVE / CHECK POWER" :
+                      thermal && limited ? "THERMAL + INPUT LIMIT" : thermal ? "THERMAL REGULATION" :
+                      limited ? "INPUT CURRENT / VOLTAGE LIMIT" : healthy || !available ? "" : "DIAGNOSTICS INCOMPLETE");
+    lv_obj_set_style_text_color(s_monitor_health,
+        lv_color_hex(fault ? CYBER_MAGENTA : thermal || limited ? CYBER_YELLOW : healthy ? kSettingsMuted : CYBER_MAGENTA), 0);
+    for (size_t i = 0; i < 12U; ++i)
+    {
+        lv_label_set_text(s_monitor_values[i], values[i]);
+        const bool warning = (i == 11U && fault) || (i == 9U && thermal) || (i == 10U && limited);
+        lv_obj_set_style_text_color(s_monitor_values[i], lv_color_hex(warning ? CYBER_MAGENTA : CYBER_TEXT), 0);
+    }
+}
+
+static void settings_monitor_details_cb(lv_event_t *)
+{
+    const bool expand = lv_obj_has_flag(s_monitor_details, LV_OBJ_FLAG_HIDDEN);
+    if (expand)
+    {
+        lv_obj_clear_flag(s_monitor_details, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_monitor_dashboard, LV_OBJ_FLAG_HIDDEN);
+    }
+    else
+    {
+        lv_obj_add_flag(s_monitor_details, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_clear_flag(s_monitor_dashboard, LV_OBJ_FLAG_HIDDEN);
+    }
+    lv_obj_scroll_to_y(s_monitor_scroll, 0, LV_ANIM_OFF);
+    lv_label_set_text(lv_obj_get_child(s_monitor_details_button, 0), expand ? "BACK TO OVERVIEW" : "DETAILS  +");
 }
 
 static void settings_charger_toggle_refresh(void)
@@ -519,13 +689,15 @@ static void settings_charger_toggle_refresh(void)
 
     if (result == ESP_OK)
     {
-        lv_label_set_text(label, enabled ? "CHARGER OFF" : "CHARGER ON");
-        lv_obj_set_style_text_color(label, lv_color_hex(CYBER_GREEN), 0);
+        lv_label_set_text(label, enabled ? "CHARGER ON / DISABLE" : "CHARGER OFF / ENABLE");
+        lv_obj_set_style_text_color(label, lv_color_hex(CYBER_YELLOW_GREEN), 0);
+        lv_obj_clear_state(s_charger_toggle, LV_STATE_DISABLED);
     }
     else
     {
-        lv_label_set_text(label, "CHARGER ERROR");
+        lv_label_set_text(label, "CHARGER STATE UNKNOWN");
         lv_obj_set_style_text_color(label, lv_color_hex(CYBER_MAGENTA), 0);
+        lv_obj_add_state(s_charger_toggle, LV_STATE_DISABLED);
     }
 }
 
@@ -551,6 +723,7 @@ static void settings_charger_toggle_cb(lv_event_t *event)
         return;
     }
     settings_charger_toggle_refresh();
+    settings_monitor_refresh();
 }
 
 static void settings_monitor_timer_cb(lv_timer_t *timer)
@@ -559,31 +732,89 @@ static void settings_monitor_timer_cb(lv_timer_t *timer)
     if (s_settings_popup == NULL || lv_obj_has_flag(s_settings_popup, LV_OBJ_FLAG_HIDDEN))
         return;
     settings_monitor_refresh();
+    settings_charger_toggle_refresh();
 }
 
 static void settings_sd_info_refresh(void)
 {
-    char info_text[384];
-    if (settings_control_read_sd_info(info_text, sizeof(info_text)) != ESP_OK)
+    char info_text[384]{};
+    char values[7][64];
+    for (auto &value : values)
+        std::snprintf(value, sizeof(value), "--");
+    const bool available = settings_control_read_sd_info(info_text, sizeof(info_text)) == ESP_OK;
+    if (available)
     {
-        lv_label_set_text(s_sd_info_values[0], "UNAVAILABLE");
-        return;
-    }
-    char *save = NULL;
-    char *line = strtok_r(info_text, "\n", &save);
-    size_t index = 0U;
-    while (line != NULL && index < 8U)
-    {
-        char *separator = strchr(line, '\t');
-        if (separator != NULL)
+        char *save = NULL;
+        for (char *line = strtok_r(info_text, "\n", &save); line != NULL; line = strtok_r(NULL, "\n", &save))
         {
+            char *separator = strchr(line, '\t');
+            if (separator == NULL)
+                continue;
             *separator = '\0';
-            lv_label_set_text(s_sd_info_names[index], line);
-            lv_label_set_text(s_sd_info_values[index], separator + 1);
+            for (size_t i = 0; i < 7U; ++i)
+                if (strcmp(line, kSdFields[i]) == 0)
+                    std::snprintf(values[i], sizeof(values[i]), "%s", separator + 1);
         }
-        line = strtok_r(NULL, "\n", &save);
-        ++index;
     }
+    unsigned long long capacity_mb = 0;
+    int capacity_end = 0;
+    if (available && values[2][0] != '-' &&
+        std::sscanf(values[2], "%llu MB%n", &capacity_mb, &capacity_end) == 1 &&
+        capacity_end > 0 && values[2][capacity_end] == '\0' && capacity_mb > 0ULL)
+    {
+        char capacity[48];
+        if (capacity_mb >= 1024ULL)
+            std::snprintf(capacity, sizeof(capacity), "%llu.%llu GiB", capacity_mb / 1024ULL,
+                          (capacity_mb % 1024ULL) * 10ULL / 1024ULL);
+        else
+            std::snprintf(capacity, sizeof(capacity), "%llu MiB", capacity_mb);
+        lv_label_set_text(s_sd_capacity, capacity);
+        // The service reports binary megabytes; label the diagnostic value accordingly.
+        std::snprintf(values[2], sizeof(values[2]), "%llu MiB", capacity_mb);
+    }
+    else
+        lv_label_set_text(s_sd_capacity, "--");
+    lv_obj_set_style_text_color(s_sd_capacity, lv_color_hex(available ? CYBER_YELLOW_GREEN : CYBER_MAGENTA), 0);
+    lv_obj_set_style_line_color(s_sd_card_outline, lv_color_hex(available ? CYBER_YELLOW_GREEN : kSettingsMuted), 0);
+    lv_label_set_text(s_sd_name, !available ? "CARD NOT READY" :
+                      strcmp(values[1], "--") == 0 ? "UNIDENTIFIED CARD" : values[1]);
+    lv_label_set_text(s_sd_type, !available ? "INSERT / CHECK SD CARD" :
+                      strcmp(values[0], "--") == 0 ? "" : values[0]);
+    const bool msc = settings_control_is_sd_msc_enabled();
+    const bool local = available && strcmp(values[6], "FAT MOUNT") == 0 && !msc;
+    const bool raw = available && strcmp(values[6], "RAW") == 0 && !msc;
+    lv_label_set_text(s_sd_target, !available ? "UNAVAILABLE" : msc ? "USB EXPORT" : local || raw ? "DEVICE" : "UNKNOWN");
+    lv_label_set_text(s_sd_flow, available && (msc || local || raw) ? LV_SYMBOL_RIGHT "  " LV_SYMBOL_RIGHT : "--");
+    lv_obj_set_style_text_color(s_sd_flow, lv_color_hex(msc ? CYBER_CYAN : CYBER_YELLOW_GREEN), 0);
+    lv_label_set_text(s_sd_access, !available ? "CARD UNAVAILABLE" : msc ? "USB MSC ENABLED" :
+                      local ? "LOCAL FILE ACCESS" : raw ? "RAW CARD ACCESS" : "ACCESS UNKNOWN");
+    lv_obj_set_style_text_color(s_sd_access, lv_color_hex(!available ? CYBER_MAGENTA : msc ? CYBER_CYAN : CYBER_TEXT), 0);
+    lv_label_set_text(s_sd_note, !available ? "CARD MISSING OR INITIALIZATION FAILED" :
+                      msc ? "EJECT ON HOST BEFORE DISABLING" : local ? "FILES AVAILABLE ON DEVICE" :
+                      raw ? "FILESYSTEM NOT MOUNTED" : "CHECK CARD ACCESS MODE");
+    for (size_t i = 0; i < 7U; ++i)
+        lv_label_set_text(s_sd_info_values[i], values[i]);
+    lv_label_set_text(lv_obj_get_child(s_sd_msc_toggle, 0), msc ? "USB MSC ON / DISABLE" : "USB MSC OFF / ENABLE");
+    // The service can initialize a newly inserted card when enabling MSC.
+    // Keep retry and stop available even when the last metadata read failed.
+    lv_obj_clear_state(s_sd_msc_toggle, LV_STATE_DISABLED);
+}
+
+static void settings_sd_details_cb(lv_event_t *)
+{
+    const bool details = lv_obj_has_flag(s_sd_details, LV_OBJ_FLAG_HIDDEN);
+    if (details)
+    {
+        lv_obj_add_flag(s_sd_dashboard, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_clear_flag(s_sd_details, LV_OBJ_FLAG_HIDDEN);
+    }
+    else
+    {
+        lv_obj_add_flag(s_sd_details, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_clear_flag(s_sd_dashboard, LV_OBJ_FLAG_HIDDEN);
+    }
+    lv_obj_scroll_to_y(s_sd_content, 0, LV_ANIM_OFF);
+    lv_label_set_text(lv_obj_get_child(s_sd_details_button, 0), details ? "BACK TO OVERVIEW" : "DETAILS  +");
 }
 
 static void settings_sd_msc_toggle_cb(lv_event_t *event)
@@ -591,13 +822,11 @@ static void settings_sd_msc_toggle_cb(lv_event_t *event)
     (void)event;
     const bool enabled = !settings_control_is_sd_msc_enabled();
     const esp_err_t result = settings_control_set_sd_msc_enabled(enabled);
-    if (result != ESP_OK)
-    {
-        lv_label_set_text_fmt(s_sd_info_values[0], "FAILED: %s", esp_err_to_name(result));
-    }
     settings_sd_info_refresh();
-    lv_label_set_text(lv_obj_get_child(s_sd_msc_toggle, 0),
-                      settings_control_is_sd_msc_enabled() ? "MSC ON" : "MSC OFF");
+    if (result != ESP_OK)
+        lv_label_set_text_fmt(s_sd_error, "MSC %s FAILED\n%s", enabled ? "ENABLE" : "DISABLE", esp_err_to_name(result));
+    else
+        lv_label_set_text(s_sd_error, "");
 }
 
 static void settings_popup_x_cb(lv_event_t *event)
@@ -622,29 +851,28 @@ static void settings_wifi_toggle_cb(lv_event_t *event)
     const esp_err_t result = wifi_control_set_enabled(!wifi_control_is_enabled());
     if (result == ESP_OK)
     {
-        lv_label_set_text(s_settings_popup_message,
+        lv_label_set_text(s_wifi_note,
                           wifi_control_is_enabled() ? "WIFI: ENABLED" : "WIFI: DISABLED");
-        lv_label_set_text(lv_obj_get_child(s_wifi_toggle, 0),
-                          wifi_control_is_enabled() ? "WIFI OFF" : "WIFI ON");
-        char status_text[96];
-        if (wifi_control_get_status(status_text, sizeof(status_text)) == ESP_OK)
-            lv_label_set_text(s_wifi_status, status_text);
+        if (!wifi_control_is_enabled())
+            lv_obj_add_flag(s_wifi_results, LV_OBJ_FLAG_HIDDEN);
+        settings_wifi_status_refresh(NULL);
     }
     else
-        lv_label_set_text_fmt(s_settings_popup_message, "WIFI TOGGLE FAILED\n%s",
+        lv_label_set_text_fmt(s_wifi_note, "TOGGLE FAILED: %s",
                               esp_err_to_name(result));
 }
 
 static void settings_bluetooth_toggle_cb(lv_event_t *event)
 {
     (void)event;
+    lv_obj_clear_flag(s_settings_popup_message, LV_OBJ_FLAG_HIDDEN);
     const esp_err_t result = bluetooth_control_set_enabled(!bluetooth_control_is_enabled());
     if (result == ESP_OK)
     {
         lv_label_set_text(s_settings_popup_message,
                           bluetooth_control_is_enabled() ? "BLE: ENABLED" : "BLE: DISABLED");
         lv_label_set_text(lv_obj_get_child(s_bluetooth_toggle, 0),
-                          bluetooth_control_is_enabled() ? "BLE OFF" : "BLE ON");
+                          bluetooth_control_is_enabled() ? "BLE ON / DISABLE" : "BLE OFF / ENABLE");
         char status_text[32];
         if (bluetooth_control_get_status(status_text, sizeof(status_text)) == ESP_OK)
             lv_label_set_text(s_bluetooth_status, status_text);
@@ -658,20 +886,23 @@ static void settings_bluetooth_toggle_cb(lv_event_t *event)
 static void settings_bluetooth_info_refresh(void)
 {
     bluetooth_control_info_t info{};
-    if (bluetooth_control_get_info(&info) != ESP_OK)
-        return;
+    const bool available = bluetooth_control_get_info(&info) == ESP_OK;
+    const bool enabled = bluetooth_control_is_enabled();
+    lv_obj_set_style_text_opa(s_radio_icon[1], enabled ? LV_OPA_COVER : 21, 0);
+    lv_label_set_text(s_bluetooth_status, !available ? "UNAVAILABLE" : !enabled ? "RADIO OFF" :
+                      info.connected ? "CONNECTED" : bluetooth_control_scan_is_active() ? "SCANNING" : "ADVERTISING");
 
     char rssi_text[24];
-    if (info.rssi_valid)
+    if (available && enabled && info.connected && info.rssi_valid)
         std::snprintf(rssi_text, sizeof(rssi_text), "%d dBm", info.rssi_dbm);
     else
         std::snprintf(rssi_text, sizeof(rssi_text), "--");
 
     const char *values[] = {
-        info.advertised_name,
-        info.local_address,
-        info.connected ? "CONNECTED" : "DISCONNECTED",
-        info.host_identifier,
+        available && info.advertised_name[0] ? info.advertised_name : "--",
+        available && info.local_address[0] ? info.local_address : "--",
+        !available ? "UNKNOWN" : info.connected ? "CONNECTED" : "NO CENTRAL",
+        available && info.connected && info.host_identifier[0] ? info.host_identifier : "--",
         rssi_text,
     };
     for (size_t index = 0; index < 5U; ++index)
@@ -690,7 +921,7 @@ static void settings_bluetooth_status_refresh(lv_timer_t *timer)
     if (bluetooth_control_get_status(status_text, sizeof(status_text)) == ESP_OK)
         lv_label_set_text(s_bluetooth_status, status_text);
     lv_label_set_text(lv_obj_get_child(s_bluetooth_toggle, 0),
-                      bluetooth_control_is_enabled() ? "BLE OFF" : "BLE ON");
+                      bluetooth_control_is_enabled() ? "BLE ON / DISABLE" : "BLE OFF / ENABLE");
     settings_bluetooth_info_refresh();
 }
 
@@ -701,21 +932,29 @@ static void settings_wifi_status_refresh(lv_timer_t *timer)
         lv_obj_has_flag(s_settings_popup, LV_OBJ_FLAG_HIDDEN) ||
         lv_obj_has_flag(s_wifi_status, LV_OBJ_FLAG_HIDDEN))
         return;
-    if (s_wifi_scan_running.load())
+    char status[96]{};
+    const bool enabled = wifi_control_is_enabled();
+    const bool available = wifi_control_get_status(status, sizeof(status)) == ESP_OK;
+    const bool connected = available && strstr(status, "CONNECTED") && !strstr(status, "DISCONNECTED");
+    const char *network = strstr(status, "CONNECTED // ");
+    lv_label_set_text(s_wifi_status, s_wifi_scan_running.load() ? "SCANNING" : !available ? "UNAVAILABLE" :
+                      !enabled ? "RADIO OFF" : connected ? "CONNECTED" : "NOT CONNECTED");
+    lv_label_set_text(s_wifi_network, connected ? (network ? network + 13 : "NETWORK CONNECTED") :
+                      enabled ? "SELECT OR ENTER A NETWORK" : "ENABLE WI-FI TO CONNECT");
+    lv_obj_set_style_text_opa(s_radio_icon[0], enabled ? LV_OPA_COVER : 21, 0);
+    lv_label_set_text(lv_obj_get_child(s_wifi_toggle, 0), enabled ? "WIFI ON / DISABLE" : "WIFI OFF / ENABLE");
+    for (auto *button : {s_wifi_scan, s_wifi_connect})
     {
-        lv_label_set_text(s_wifi_status, "SCANNING...");
-        return;
+        if (!enabled || s_wifi_scan_running.load()) lv_obj_add_state(button, LV_STATE_DISABLED);
+        else lv_obj_clear_state(button, LV_STATE_DISABLED);
     }
-    char status_text[96];
-    if (wifi_control_get_status(status_text, sizeof(status_text)) == ESP_OK)
-        lv_label_set_text(s_wifi_status, status_text);
 }
 
 static void settings_wifi_result_cb(lv_event_t *event);
 
-static lv_obj_t *settings_wifi_result_button(const char *ssid, lv_coord_t y)
+static lv_obj_t *settings_wifi_result_button(const char *ssid, const char *signal, lv_coord_t y)
 {
-    lv_obj_t *row = page_ui_button(s_wifi_results, NULL, ssid, 512, 30,
+    lv_obj_t *row = page_ui_button(s_wifi_results, NULL, ssid, 512, 46,
                                    settings_wifi_result_cb,
                                    s_wifi_ssids[s_wifi_ssid_count]);
     lv_obj_set_pos(row, 0, y);
@@ -727,6 +966,14 @@ static lv_obj_t *settings_wifi_result_button(const char *ssid, lv_coord_t y)
                                 lv_color_hex(CYBER_YELLOW_GREEN), 0);
     lv_obj_set_style_text_font(lv_obj_get_child(row, 0),
                                &lv_font_ShareTechMono1_16, 0);
+    lv_obj_t *name = lv_obj_get_child(row, 0);
+    lv_obj_set_size(name, 316, LV_SIZE_CONTENT);
+    lv_label_set_long_mode(name, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_align(name, LV_ALIGN_LEFT_MID, 12, 0);
+    lv_obj_set_style_text_align(name, LV_TEXT_ALIGN_LEFT, 0);
+    lv_obj_t *rssi = page_ui_label(row, signal, &lv_font_ShareTechMono1_16, CYBER_CYAN);
+    lv_obj_align(rssi, LV_ALIGN_RIGHT_MID, -12, 0);
+    lv_obj_remove_flag(rssi, LV_OBJ_FLAG_CLICKABLE);
     return row;
 }
 
@@ -735,14 +982,16 @@ static void settings_wifi_scan_cb(lv_event_t *event)
     (void)event;
     if (s_wifi_scan_running.exchange(true))
         return;
-    lv_label_set_text(s_settings_popup_message, "SCANNING WIFI...");
+    lv_label_set_text(s_wifi_note, "SCANNING NEARBY NETWORKS...");
+    settings_wifi_status_refresh(NULL);
     lv_obj_add_flag(s_wifi_results, LV_OBJ_FLAG_HIDDEN);
     s_wifi_scan_done.store(false);
     s_wifi_scan_result.store(ESP_ERR_NOT_FINISHED);
     if (xTaskCreate(settings_wifi_scan_worker, "wifi_scan", 4096, NULL, 5, NULL) != pdPASS)
     {
         s_wifi_scan_running.store(false);
-        lv_label_set_text(s_settings_popup_message, "WIFI SCAN FAILED\nNO TASK MEMORY");
+        lv_label_set_text(s_wifi_note, "SCAN FAILED: NO TASK MEMORY");
+        settings_wifi_status_refresh(NULL);
     }
     else if (s_wifi_scan_timer != NULL)
     {
@@ -761,7 +1010,7 @@ static void settings_wifi_result_cb(lv_event_t *event)
     lv_textarea_set_text(s_wifi_ssid, ssid);
     lv_textarea_set_text(s_wifi_password, "");
     settings_wifi_keyboard_show(s_wifi_password);
-    lv_label_set_text(s_settings_popup_message, "ENTER PASSWORD TO CONNECT");
+    lv_label_set_text(s_wifi_note, "ENTER PASSWORD TO CONNECT");
 }
 
 static void settings_wifi_connect_cb(lv_event_t *event)
@@ -770,10 +1019,23 @@ static void settings_wifi_connect_cb(lv_event_t *event)
     const esp_err_t result = wifi_control_connect(
         lv_textarea_get_text(s_wifi_ssid), lv_textarea_get_text(s_wifi_password));
     if (result == ESP_OK)
-        lv_label_set_text(s_settings_popup_message, "WIFI CONNECTING...");
+    {
+        lv_label_set_text(s_wifi_note, "CONNECTION REQUESTED");
+        settings_wifi_status_refresh(NULL);
+    }
     else
-        lv_label_set_text_fmt(s_settings_popup_message, "WIFI CONNECT FAILED\n%s",
+        lv_label_set_text_fmt(s_wifi_note, "CONNECT FAILED: %s",
                               esp_err_to_name(result));
+}
+
+static void settings_sleep_confirm(settings_action_t action);
+
+static void settings_popup_no_cb(lv_event_t *event)
+{
+    if (s_settings_action == SETTINGS_ACTION_SLEEP_MODE)
+        settings_sleep_confirm(SETTINGS_ACTION_DEEP_SLEEP);
+    else
+        settings_popup_close_cb(event);
 }
 
 static void settings_popup_yes_cb(lv_event_t *event)
@@ -781,6 +1043,9 @@ static void settings_popup_yes_cb(lv_event_t *event)
     (void)event;
     switch (s_settings_action)
     {
+    case SETTINGS_ACTION_SLEEP_MODE:
+        settings_sleep_confirm(SETTINGS_ACTION_LIGHT_SLEEP);
+        return;
     case SETTINGS_ACTION_SD_MSC:
     {
         const bool enabled = !settings_control_is_sd_msc_enabled();
@@ -840,6 +1105,8 @@ static void settings_popup_show(const char *title, const char *body,
     if (s_settings_popup == NULL)
         return;
     s_settings_action = action;
+    if (s_overview_timer != NULL)
+        lv_timer_pause(s_overview_timer);
     lv_obj_clear_flag(s_settings_popup, LV_OBJ_FLAG_HIDDEN);
     lv_obj_move_foreground(s_settings_popup);
     lv_label_set_text(s_settings_popup_title, title);
@@ -854,6 +1121,7 @@ static void settings_popup_show(const char *title, const char *body,
     settings_check_rows_hide();
     lv_label_set_text(s_settings_popup_message, body);
     lv_obj_clear_flag(s_settings_popup_message, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_pos(s_settings_popup_message, 24, 72);
     lv_obj_set_height(s_settings_popup_message, 250);
     lv_obj_set_style_text_font(s_settings_popup_message, &lv_font_ShareTechMono1_16, 0);
     lv_obj_set_style_text_color(s_settings_popup_message, lv_color_hex(CYBER_TEXT), 0);
@@ -866,28 +1134,22 @@ static void settings_popup_show(const char *title, const char *body,
     lv_obj_add_flag(s_wifi_results, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(s_wifi_close, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(s_monitor_scroll, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(s_monitor_details_button, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(s_charger_toggle, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_add_flag(s_brightness_slider, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_add_flag(s_brightness_value, LV_OBJ_FLAG_HIDDEN);
     lv_obj_clear_flag(s_settings_popup_x, LV_OBJ_FLAG_HIDDEN);
-    for (size_t index = 0; index < 12U; ++index)
-    {
-        lv_obj_add_flag(s_monitor_lines[index], LV_OBJ_FLAG_HIDDEN);
-        lv_obj_add_flag(s_monitor_names[index], LV_OBJ_FLAG_HIDDEN);
-        lv_obj_add_flag(s_monitor_values[index], LV_OBJ_FLAG_HIDDEN);
-    }
+    for (auto *visual : s_radio_visual)
+        lv_obj_add_flag(visual, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(s_wifi_note, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(s_wifi_network, LV_OBJ_FLAG_HIDDEN);
     for (size_t index = 0; index < 5U; ++index)
     {
-        lv_obj_add_flag(s_bluetooth_info_lines[index], LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_bluetooth_info_names[index], LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_bluetooth_info_values[index], LV_OBJ_FLAG_HIDDEN);
     }
     lv_obj_add_flag(s_sd_msc_toggle, LV_OBJ_FLAG_HIDDEN);
-    for (size_t index = 0; index < 8U; ++index)
-    {
-        lv_obj_add_flag(s_sd_info_names[index], LV_OBJ_FLAG_HIDDEN);
-        lv_obj_add_flag(s_sd_info_values[index], LV_OBJ_FLAG_HIDDEN);
-    }
+    lv_obj_add_flag(s_sd_content, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(s_sd_details_button, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(s_sd_error, LV_OBJ_FLAG_HIDDEN);
     for (size_t index = 0; index < kFlowUiCapacity; ++index)
     {
         lv_obj_add_flag(s_ship_names[index], LV_OBJ_FLAG_HIDDEN);
@@ -929,103 +1191,85 @@ static void settings_popup_show(const char *title, const char *body,
     }
 }
 
+static void settings_sleep_confirm(settings_action_t action)
+{
+    const bool deep = action == SETTINGS_ACTION_DEEP_SLEEP;
+    settings_popup_show(deep ? "DEEP SLEEP" : "LIGHT SLEEP",
+                        deep ? "ENTER DEEP SLEEP NOW?\nRESET REQUIRED TO WAKE."
+                             : "ENTER LIGHT SLEEP NOW?",
+                        action, true);
+}
+
 static void settings_connection_cb(lv_event_t *event)
 {
     const char *kind = static_cast<const char *>(lv_event_get_user_data(event));
-    if (kind == NULL || kind[0] != 'W')
-    {
-        settings_popup_show("BLUETOOTH LINK", "BLE READY", SETTINGS_ACTION_NONE, false);
-        char bluetooth_status_text[32];
-        if (bluetooth_control_get_status(bluetooth_status_text,
-                                          sizeof(bluetooth_status_text)) == ESP_OK)
-        {
-            lv_label_set_text(s_bluetooth_status, bluetooth_status_text);
-            lv_obj_clear_flag(s_bluetooth_status, LV_OBJ_FLAG_HIDDEN);
-        }
-        settings_bluetooth_info_refresh();
-        for (size_t index = 0; index < 5U; ++index)
-        {
-            lv_obj_clear_flag(s_bluetooth_info_lines[index], LV_OBJ_FLAG_HIDDEN);
-            lv_obj_clear_flag(s_bluetooth_info_names[index], LV_OBJ_FLAG_HIDDEN);
-            lv_obj_clear_flag(s_bluetooth_info_values[index], LV_OBJ_FLAG_HIDDEN);
-        }
-        lv_obj_add_flag(s_settings_popup_message, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_clear_flag(s_bluetooth_toggle, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_add_flag(s_settings_popup_yes, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_add_flag(s_settings_popup_no, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_add_flag(s_settings_popup_alt, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_set_pos(s_bluetooth_toggle, 24, 486);
-        lv_obj_set_size(s_bluetooth_toggle, 512, 48);
-        lv_label_set_text(lv_obj_get_child(s_bluetooth_toggle, 0),
-                          bluetooth_control_is_enabled() ? "BLE OFF" : "BLE ON");
-        if (s_bluetooth_status_timer != NULL)
-            lv_timer_resume(s_bluetooth_status_timer);
-        return;
-    }
-    settings_popup_show("WIFI LINK", "WIFI READY", SETTINGS_ACTION_NONE, false);
-    char wifi_status_text[96];
-    if (wifi_control_get_status(wifi_status_text, sizeof(wifi_status_text)) == ESP_OK)
-    {
-        lv_label_set_text(s_wifi_status, wifi_status_text);
-        lv_obj_clear_flag(s_wifi_status, LV_OBJ_FLAG_HIDDEN);
-        if (s_wifi_status_timer != NULL)
-            lv_timer_resume(s_wifi_status_timer);
-    }
-    lv_obj_add_flag(s_settings_popup_message, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_clear_flag(s_wifi_toggle, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_clear_flag(s_wifi_scan, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_clear_flag(s_wifi_connect, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_clear_flag(s_wifi_ssid, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_clear_flag(s_wifi_password, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_add_flag(s_wifi_results, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_add_flag(s_wifi_close, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_set_pos(s_wifi_ssid, 24, 72);
-    lv_obj_set_pos(s_wifi_password, 24, 128);
-    lv_obj_set_pos(s_wifi_results, 24, 190);
-    lv_obj_set_size(s_wifi_results, 512, 180);
-    lv_obj_set_pos(s_wifi_scan, 24, 382);
-    lv_obj_set_pos(s_wifi_connect, 24, 434);
-    lv_obj_set_pos(s_wifi_toggle, 24, 486);
-    lv_obj_set_size(s_wifi_scan, 512, 48);
-    lv_obj_set_size(s_wifi_connect, 512, 48);
-    lv_obj_set_size(s_wifi_toggle, 512, 48);
+    const bool wifi = kind != NULL && kind[0] == 'W';
+    settings_popup_show(wifi ? "WI-FI" : "BLUETOOTH", "", SETTINGS_ACTION_NONE, false);
     lv_obj_add_flag(s_settings_popup_yes, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(s_settings_popup_no, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(s_settings_popup_alt, LV_OBJ_FLAG_HIDDEN);
-    lv_label_set_text(lv_obj_get_child(s_wifi_toggle, 0),
-                      wifi_control_is_enabled() ? "WIFI OFF" : "WIFI ON");
+    lv_obj_add_flag(s_settings_popup_message, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_clear_flag(s_radio_visual[wifi ? 0 : 1], LV_OBJ_FLAG_HIDDEN);
+    if (!wifi)
+    {
+        lv_obj_clear_flag(s_bluetooth_status, LV_OBJ_FLAG_HIDDEN);
+        for (size_t index = 0; index < 5U; ++index)
+        {
+            lv_obj_clear_flag(s_bluetooth_info_names[index], LV_OBJ_FLAG_HIDDEN);
+            lv_obj_clear_flag(s_bluetooth_info_values[index], LV_OBJ_FLAG_HIDDEN);
+        }
+        lv_obj_clear_flag(s_bluetooth_toggle, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_pos(s_settings_popup_message, 24, 438);
+        lv_obj_set_height(s_settings_popup_message, 42);
+        settings_bluetooth_status_refresh(NULL);
+        lv_timer_resume(s_bluetooth_status_timer);
+        return;
+    }
+    for (auto *object : {s_wifi_status, s_wifi_network, s_wifi_note, s_wifi_toggle,
+                         s_wifi_scan, s_wifi_connect, s_wifi_ssid, s_wifi_password})
+        lv_obj_clear_flag(object, LV_OBJ_FLAG_HIDDEN);
+    lv_label_set_text(s_wifi_note, "SCAN OR ENTER AN SSID");
+    lv_obj_set_pos(s_wifi_ssid, 24, 192);
+    lv_obj_set_pos(s_wifi_password, 24, 244);
+    lv_obj_set_size(s_wifi_ssid, 512, 44);
+    lv_obj_set_size(s_wifi_password, 512, 44);
+    lv_obj_set_pos(s_wifi_results, 24, 326);
+    lv_obj_set_size(s_wifi_results, 512, 96);
+    lv_obj_set_pos(s_wifi_scan, 24, 434);
+    lv_obj_set_size(s_wifi_scan, 244, 44);
+    lv_obj_set_pos(s_wifi_connect, 292, 434);
+    lv_obj_set_size(s_wifi_connect, 244, 44);
+    // A scan may finish while the popup is closed or after this page is recreated.
+    for (auto *button : {s_wifi_toggle, s_wifi_scan, s_wifi_connect})
+    {
+        if (s_wifi_scan_running.load()) lv_obj_add_state(button, LV_STATE_DISABLED);
+        else lv_obj_clear_state(button, LV_STATE_DISABLED);
+    }
+    if (s_wifi_scan_running.load()) lv_timer_resume(s_wifi_scan_timer);
+    settings_wifi_status_refresh(NULL);
+    lv_timer_resume(s_wifi_status_timer);
 }
 
 static void settings_monitor_cb(lv_event_t *event)
 {
     (void)event;
-    char power_text[512];
-    const esp_err_t result = settings_control_read_power(power_text, sizeof(power_text));
-    if (result == ESP_OK)
-    {
-        settings_popup_show("POWER MONITOR", power_text, SETTINGS_ACTION_NONE, false);
-        lv_obj_add_flag(s_settings_popup_yes, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_add_flag(s_settings_popup_no, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_add_flag(s_settings_popup_alt, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_clear_flag(s_settings_popup_x, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_add_flag(s_settings_popup_message, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_clear_flag(s_monitor_scroll, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_scroll_to_y(s_monitor_scroll, 0, LV_ANIM_OFF);
-        lv_obj_clear_flag(s_charger_toggle, LV_OBJ_FLAG_HIDDEN);
-        for (size_t index = 0; index < 12U; ++index)
-        {
-            lv_obj_clear_flag(s_monitor_lines[index], LV_OBJ_FLAG_HIDDEN);
-            lv_obj_clear_flag(s_monitor_names[index], LV_OBJ_FLAG_HIDDEN);
-            lv_obj_clear_flag(s_monitor_values[index], LV_OBJ_FLAG_HIDDEN);
-        }
-        settings_monitor_refresh();
-        settings_charger_toggle_refresh();
-        if (s_monitor_timer != NULL)
-            lv_timer_del(s_monitor_timer);
-        s_monitor_timer = lv_timer_create(settings_monitor_timer_cb, 1000, NULL);
-    }
-    else
-        settings_popup_show("POWER MONITOR", "POWER DATA UNAVAILABLE", SETTINGS_ACTION_NONE, false);
+    settings_popup_show("POWER MONITOR", "", SETTINGS_ACTION_NONE, false);
+    lv_obj_add_flag(s_settings_popup_yes, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(s_settings_popup_no, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(s_settings_popup_alt, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(s_settings_popup_message, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_clear_flag(s_monitor_scroll, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_scroll_to_y(s_monitor_scroll, 0, LV_ANIM_OFF);
+    lv_obj_add_flag(s_monitor_details, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_clear_flag(s_monitor_dashboard, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_clear_flag(s_monitor_details_button, LV_OBJ_FLAG_HIDDEN);
+    lv_label_set_text(lv_obj_get_child(s_monitor_details_button, 0), "DETAILS  +");
+    lv_obj_clear_flag(s_charger_toggle, LV_OBJ_FLAG_HIDDEN);
+    settings_monitor_refresh();
+    settings_charger_toggle_refresh();
+    if (s_monitor_timer != NULL)
+        lv_timer_del(s_monitor_timer);
+    s_monitor_timer = lv_timer_create(settings_monitor_timer_cb, 1000, NULL);
 }
 
 static void settings_sd_msc_cb(lv_event_t *event)
@@ -1036,15 +1280,16 @@ static void settings_sd_msc_cb(lv_event_t *event)
     lv_obj_add_flag(s_settings_popup_yes, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(s_settings_popup_no, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(s_settings_popup_alt, LV_OBJ_FLAG_HIDDEN);
-    settings_sd_info_refresh();
+    lv_obj_clear_flag(s_sd_content, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_clear_flag(s_sd_dashboard, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(s_sd_details, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_clear_flag(s_sd_details_button, LV_OBJ_FLAG_HIDDEN);
+    lv_label_set_text(lv_obj_get_child(s_sd_details_button, 0), "DETAILS  +");
+    lv_obj_scroll_to_y(s_sd_content, 0, LV_ANIM_OFF);
+    lv_obj_clear_flag(s_sd_error, LV_OBJ_FLAG_HIDDEN);
+    lv_label_set_text(s_sd_error, "");
     lv_obj_clear_flag(s_sd_msc_toggle, LV_OBJ_FLAG_HIDDEN);
-    lv_label_set_text(lv_obj_get_child(s_sd_msc_toggle, 0),
-                      settings_control_is_sd_msc_enabled() ? "MSC ON" : "MSC OFF");
-    for (size_t index = 0; index < 8U; ++index)
-    {
-        lv_obj_clear_flag(s_sd_info_names[index], LV_OBJ_FLAG_HIDDEN);
-        lv_obj_clear_flag(s_sd_info_values[index], LV_OBJ_FLAG_HIDDEN);
-    }
+    settings_sd_info_refresh();
 }
 
 static void settings_brightness_changed_cb(lv_event_t *event)
@@ -1074,17 +1319,8 @@ static void settings_brightness_changed_cb(lv_event_t *event)
     lv_obj_set_style_text_color(s_brightness_value, lv_color_hex(CYBER_MAGENTA), 0);
 }
 
-static void settings_brightness_open_cb(lv_event_t *event)
+static void settings_brightness_refresh(void)
 {
-    (void)event;
-    settings_popup_show("DISPLAY BRIGHTNESS", "", SETTINGS_ACTION_NONE, false);
-    lv_obj_add_flag(s_settings_popup_message, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_add_flag(s_settings_popup_yes, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_add_flag(s_settings_popup_no, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_add_flag(s_settings_popup_alt, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_clear_flag(s_brightness_value, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_clear_flag(s_brightness_slider, LV_OBJ_FLAG_HIDDEN);
-
     std::uint8_t percent{};
     const esp_err_t result = settings_control_get_backlight_brightness(&percent);
     if (result == ESP_OK)
@@ -1097,7 +1333,7 @@ static void settings_brightness_open_cb(lv_event_t *event)
     }
     else
     {
-        lv_label_set_text(s_brightness_value, "UNAVAILABLE");
+        lv_label_set_text(s_brightness_value, "N/A");
         lv_obj_add_state(s_brightness_slider, LV_STATE_DISABLED);
         lv_obj_set_style_text_color(s_brightness_value, lv_color_hex(CYBER_MAGENTA), 0);
     }
@@ -1142,14 +1378,19 @@ static void settings_system_cb(lv_event_t *event)
         title = "SHUTDOWN";
         body = "SHUT DOWN NOW?";
         break;
+    case SETTINGS_ACTION_SLEEP_MODE:
+        settings_popup_show("SLEEP MODE", "SELECT SLEEP MODE", action, true);
+        // Split the 512 px content width evenly with a 24 px middle gap.
+        lv_obj_set_size(s_settings_popup_yes, 244, 48);
+        lv_obj_set_pos(s_settings_popup_no, 292, 490);
+        lv_obj_set_size(s_settings_popup_no, 244, 48);
+        lv_label_set_text(lv_obj_get_child(s_settings_popup_yes, 0), "LIGHT SLEEP");
+        lv_label_set_text(lv_obj_get_child(s_settings_popup_no, 0), "DEEP SLEEP");
+        return;
     case SETTINGS_ACTION_DEEP_SLEEP:
-        title = "DEEP SLEEP";
-        body = "ENTER DEEP SLEEP NOW?";
-        break;
     case SETTINGS_ACTION_LIGHT_SLEEP:
-        title = "LIGHT SLEEP";
-        body = "ENTER LIGHT SLEEP NOW?";
-        break;
+        settings_sleep_confirm(action);
+        return;
     case SETTINGS_ACTION_CHECK:
         title = "HARDWARE CHECK";
         body = "RUN HARDWARE CHECK?";
@@ -1160,16 +1401,95 @@ static void settings_system_cb(lv_event_t *event)
     settings_popup_show(title, body, action, true);
 }
 
-static lv_obj_t *settings_category(lv_obj_t *root, const char *name,
-                                   lv_coord_t y, lv_coord_t height,
-                                   uint32_t accent)
+static lv_obj_t *settings_card(lv_obj_t *root, lv_coord_t x, lv_coord_t y,
+                               lv_coord_t width, lv_coord_t height,
+                               lv_event_cb_t callback, void *user_data,
+                               uint32_t accent = 0U)
 {
-    lv_obj_t *panel = page_ui_panel(root, 28, y, 664, height, CYBER_PANEL);
-    settings_panel_style(panel, CYBER_PANEL);
-    page_ui_add_top_left_bottom_right_brackets(panel, 664, height, accent, 5);
-    lv_obj_t *heading = page_ui_label(panel, name, &lv_font_ShareTechMono1_20, accent);
-    lv_obj_set_pos(heading, 18, 12);
-    return panel;
+    lv_obj_t *card = page_ui_panel(root, x, y, width, height, CYBER_PANEL);
+    page_ui_apply_card_style(card, accent);
+    lv_obj_add_flag(card, LV_OBJ_FLAG_GESTURE_BUBBLE);
+    if (callback != NULL)
+    {
+        lv_obj_add_event_cb(card, callback, LV_EVENT_CLICKED, user_data);
+        lv_obj_set_style_bg_color(card, lv_color_hex(CYBER_PURPEL), LV_STATE_PRESSED);
+        static const lv_style_prop_t properties[] = {LV_STYLE_BG_COLOR, LV_STYLE_PROP_INV};
+        static lv_style_transition_dsc_t transition;
+        lv_style_transition_dsc_init(&transition, properties, lv_anim_path_ease_out, 120, 0, NULL);
+        lv_obj_set_style_transition(card, &transition, LV_STATE_DEFAULT);
+        lv_obj_set_style_transition(card, &transition, LV_STATE_PRESSED);
+    }
+    else
+        lv_obj_remove_flag(card, LV_OBJ_FLAG_CLICKABLE);
+    return card;
+}
+
+static lv_obj_t *settings_text(lv_obj_t *parent, const char *text, lv_coord_t x,
+                               lv_coord_t y, const lv_font_t *font, uint32_t color,
+                               lv_coord_t width = 0, lv_text_align_t align = LV_TEXT_ALIGN_LEFT)
+{
+    lv_obj_t *label = page_ui_label(parent, text, font, color);
+    lv_obj_set_pos(label, x, y);
+    lv_obj_remove_flag(label, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(label, LV_OBJ_FLAG_GESTURE_BUBBLE);
+    if (width > 0)
+    {
+        lv_obj_set_width(label, width);
+        lv_label_set_long_mode(label, LV_LABEL_LONG_MODE_DOTS);
+    }
+    lv_obj_set_style_text_align(label, align, 0);
+    return label;
+}
+
+static void settings_section(lv_obj_t *root, const char *name, lv_coord_t y, lv_coord_t line_x)
+{
+    settings_text(root, name, 28, y, &lv_font_ShareTechMono1_20, CYBER_TEXT);
+    lv_obj_t *rule = page_ui_panel(root, line_x, y + 11, 692 - line_x, 1, CYBER_PURPEL);
+    settings_panel_style(rule, CYBER_PURPEL);
+    lv_obj_remove_flag(rule, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(rule, LV_OBJ_FLAG_GESTURE_BUBBLE);
+}
+
+static void settings_display_icon_draw_cb(lv_event_t *event)
+{
+    lv_obj_t *object = static_cast<lv_obj_t *>(lv_event_get_target(event));
+    lv_area_t area{};
+    lv_obj_get_coords(object, &area);
+    lv_layer_t *layer = lv_event_get_layer(event);
+    lv_draw_arc_dsc_t arc;
+    lv_draw_arc_dsc_init(&arc);
+    arc.color = lv_color_hex(CYBER_YELLOW_GREEN);
+    arc.width = 2;
+    arc.center = {area.x1 + 16, area.y1 + 16};
+    arc.radius = 7;
+    arc.start_angle = 0;
+    arc.end_angle = 360;
+    lv_draw_arc(layer, &arc);
+    static const lv_point_precise_t rays[][2] = {
+        {{16, 0}, {16, 4}}, {{25, 7}, {28, 4}}, {{28, 16}, {32, 16}},
+        {{25, 25}, {28, 28}}, {{16, 28}, {16, 32}}, {{4, 28}, {7, 25}},
+        {{0, 16}, {4, 16}}, {{4, 4}, {7, 7}}};
+    lv_draw_line_dsc_t line;
+    lv_draw_line_dsc_init(&line);
+    line.color = lv_color_hex(CYBER_YELLOW_GREEN);
+    line.width = 2;
+    for (const auto &ray : rays)
+    {
+        line.p1 = {area.x1 + ray[0].x, area.y1 + ray[0].y};
+        line.p2 = {area.x1 + ray[1].x, area.y1 + ray[1].y};
+        lv_draw_line(layer, &line);
+    }
+}
+
+static lv_obj_t *settings_action_card(lv_obj_t *root, const char *name, const char *symbol,
+                                      lv_coord_t x, lv_coord_t y, lv_event_cb_t callback,
+                                      void *user_data, uint32_t color)
+{
+    lv_obj_t *card = settings_card(root, x, y, 324, 54, callback, user_data);
+    settings_text(card, symbol, 18, 13, &lv_font_ShareTechMono1_24, color);
+    settings_text(card, name, 62, 13, &lv_font_ShareTechMono1_24, color, 228);
+    settings_text(card, LV_SYMBOL_RIGHT, 296, 18, &lv_font_ShareTechMono1_16, color);
+    return card;
 }
 
 static void settings_popup_create(lv_obj_t *root)
@@ -1213,42 +1533,48 @@ static void settings_popup_create(lv_obj_t *root)
     lv_obj_add_flag(s_bluetooth_status, LV_OBJ_FLAG_HIDDEN);
     s_bluetooth_status_timer = lv_timer_create(settings_bluetooth_status_refresh, 1000, NULL);
     lv_timer_pause(s_bluetooth_status_timer);
+    for (size_t index = 0; index < 2; ++index)
+    {
+        s_radio_visual[index] = lv_obj_create(s_settings_popup_body);
+        settings_panel_style(s_radio_visual[index], CYBER_BG);
+        lv_obj_set_pos(s_radio_visual[index], 24, 72);
+        lv_obj_set_size(s_radio_visual[index], 112, 112);
+        lv_obj_set_style_radius(s_radio_visual[index], LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_border_width(s_radio_visual[index], 1, 0);
+        lv_obj_set_style_border_color(s_radio_visual[index], lv_color_hex(CYBER_PURPEL), 0);
+        s_radio_icon[index] = page_ui_label(s_radio_visual[index], index == 0 ? LV_SYMBOL_WIFI : LV_SYMBOL_BLUETOOTH,
+                                          &lv_font_ShareTechMono1_32, CYBER_YELLOW_GREEN);
+        lv_obj_center(s_radio_icon[index]);
+        lv_obj_add_flag(s_radio_visual[index], LV_OBJ_FLAG_HIDDEN);
+    }
+    for (auto *label : {s_wifi_status, s_bluetooth_status})
+    {
+        lv_obj_set_pos(label, 160, 86);
+        lv_obj_set_size(label, 376, 40);
+        lv_obj_set_style_text_font(label, &lv_font_ShareTechMono1_28, 0);
+        lv_obj_set_style_text_color(label, lv_color_hex(CYBER_YELLOW_GREEN), 0);
+        lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_LEFT, 0);
+    }
+    s_wifi_network = settings_text(s_settings_popup_body, "", 160, 134,
+                                  &lv_font_ShareTechMono1_16, kSettingsMuted, 376);
+    s_wifi_note = settings_text(s_settings_popup_body, "", 24, 298,
+                               &lv_font_ShareTechMono1_16, kSettingsMuted, 512);
+    lv_obj_add_flag(s_wifi_network, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(s_wifi_note, LV_OBJ_FLAG_HIDDEN);
     static const char *const bluetooth_info_names[] = {
-        "ADVERTISED NAME", "LOCAL BD ADDRESS", "CONNECTION STATUS",
-        "HOST IDENTIFIER", "RSSI"};
-    static lv_point_precise_t bluetooth_separator_points[] = {{0, 0}, {512, 0}};
+        "ADVERTISED NAME", "LOCAL ADDRESS", "CENTRAL LINK", "CENTRAL IDENTIFIER", "LINK RSSI"};
+    const lv_coord_t xs[] = {24, 24, 24, 24, 360};
+    const lv_coord_t ys[] = {216, 278, 336, 398, 336};
+    const lv_coord_t widths[] = {512, 512, 312, 512, 176};
     for (size_t index = 0; index < 5U; ++index)
     {
-        const lv_coord_t row_y = 74 + static_cast<lv_coord_t>(index) * 40;
-        s_bluetooth_info_names[index] = lv_label_create(s_settings_popup_body);
-        lv_obj_set_pos(s_bluetooth_info_names[index], 24, row_y);
-        lv_obj_set_size(s_bluetooth_info_names[index], 260, 32);
-        lv_obj_set_style_text_font(s_bluetooth_info_names[index],
-                                   &lv_font_ShareTechMono1_16, 0);
-        lv_obj_set_style_text_color(s_bluetooth_info_names[index],
-                                    lv_color_hex(CYBER_TEXT), 0);
-        lv_label_set_text(s_bluetooth_info_names[index], bluetooth_info_names[index]);
-        s_bluetooth_info_values[index] = lv_label_create(s_settings_popup_body);
-        lv_obj_set_pos(s_bluetooth_info_values[index], 300, row_y);
-        lv_obj_set_size(s_bluetooth_info_values[index], 236, 32);
-        lv_obj_set_style_text_font(s_bluetooth_info_values[index],
-                                   &lv_font_ShareTechMono1_16, 0);
-        lv_obj_set_style_text_color(s_bluetooth_info_values[index],
-                                    lv_color_hex(CYBER_YELLOW_GREEN), 0);
-        lv_obj_set_style_text_align(s_bluetooth_info_values[index],
-                                    LV_TEXT_ALIGN_RIGHT, 0);
-        lv_label_set_long_mode(s_bluetooth_info_values[index], LV_LABEL_LONG_MODE_DOTS);
-        s_bluetooth_info_lines[index] = lv_line_create(s_settings_popup_body);
-        lv_obj_set_pos(s_bluetooth_info_lines[index], 24, row_y + 34);
-        lv_obj_set_size(s_bluetooth_info_lines[index], 512, 1);
-        lv_line_set_points(s_bluetooth_info_lines[index], bluetooth_separator_points, 2);
-        lv_obj_set_style_line_width(s_bluetooth_info_lines[index], 1, 0);
-        lv_obj_set_style_line_color(s_bluetooth_info_lines[index],
-                                    lv_color_hex(CYBER_YELLOW_GREEN), 0);
-        lv_obj_set_style_line_opa(s_bluetooth_info_lines[index], LV_OPA_30, 0);
+        s_bluetooth_info_names[index] = settings_text(s_settings_popup_body, bluetooth_info_names[index],
+            xs[index], ys[index], &lv_font_ShareTechMono1_16, kSettingsMuted, widths[index]);
+        s_bluetooth_info_values[index] = settings_text(s_settings_popup_body, "--",
+            xs[index], ys[index] + 19, index == 0 || index == 2 || index == 4 ? &lv_font_ShareTechMono1_24 : &lv_font_ShareTechMono1_16,
+            index == 2 || index == 4 ? CYBER_CYAN : CYBER_TEXT, widths[index]);
         lv_obj_add_flag(s_bluetooth_info_names[index], LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_bluetooth_info_values[index], LV_OBJ_FLAG_HIDDEN);
-        lv_obj_add_flag(s_bluetooth_info_lines[index], LV_OBJ_FLAG_HIDDEN);
     }
     s_settings_popup_message = page_ui_label(s_settings_popup_body, "", &lv_font_ShareTechMono1_16, CYBER_TEXT);
     lv_obj_set_pos(s_settings_popup_message, 24, 72);
@@ -1267,68 +1593,88 @@ static void settings_popup_create(lv_obj_t *root)
         lv_obj_set_style_text_align(close_label, LV_TEXT_ALIGN_CENTER, 0);
         lv_obj_set_style_text_font(close_label, &lv_font_ShareTechMono1_20, 0);
     }
-    s_brightness_value = page_ui_label(s_settings_popup_body, "50%",
-                                       &lv_font_ShareTechMono1_28, CYBER_YELLOW_GREEN);
-    lv_obj_set_pos(s_brightness_value, 24, 180);
-    lv_obj_set_width(s_brightness_value, 512);
-    lv_obj_set_style_text_align(s_brightness_value, LV_TEXT_ALIGN_CENTER, 0);
-    s_brightness_slider = lv_slider_create(s_settings_popup_body);
-    lv_obj_set_size(s_brightness_slider, 512, 20);
-    lv_obj_set_pos(s_brightness_slider, 24, 246);
-    lv_slider_set_range(s_brightness_slider, 0, 100);
-    lv_obj_set_style_bg_color(s_brightness_slider, lv_color_hex(CYBER_GRID), LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(s_brightness_slider, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_set_style_radius(s_brightness_slider, 0, LV_PART_MAIN);
-    lv_obj_set_style_bg_color(s_brightness_slider, lv_color_hex(CYBER_YELLOW_GREEN),
-                              LV_PART_INDICATOR);
-    lv_obj_set_style_bg_opa(s_brightness_slider, LV_OPA_COVER, LV_PART_INDICATOR);
-    lv_obj_set_style_radius(s_brightness_slider, 0, LV_PART_INDICATOR);
-    lv_obj_set_style_bg_color(s_brightness_slider, lv_color_hex(CYBER_YELLOW_GREEN),
-                              LV_PART_KNOB);
-    lv_obj_set_style_radius(s_brightness_slider, LV_RADIUS_CIRCLE, LV_PART_KNOB);
-    lv_obj_add_event_cb(s_brightness_slider, settings_brightness_changed_cb,
-                        LV_EVENT_VALUE_CHANGED, NULL);
-    lv_obj_add_flag(s_brightness_value, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_add_flag(s_brightness_slider, LV_OBJ_FLAG_HIDDEN);
     s_monitor_scroll = lv_obj_create(s_settings_popup_body);
-    lv_obj_set_size(s_monitor_scroll, 512, 400);
+    lv_obj_set_size(s_monitor_scroll, 512, 352);
     lv_obj_set_pos(s_monitor_scroll, 24, 72);
-    settings_panel_style(s_monitor_scroll, CYBER_BG);
+    settings_panel_style(s_monitor_scroll, CYBER_PANEL);
+    lv_obj_set_style_bg_opa(s_monitor_scroll, LV_OPA_TRANSP, 0);
     lv_obj_add_flag(s_monitor_scroll, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_remove_flag(s_monitor_scroll, LV_OBJ_FLAG_SCROLL_CHAIN);
     lv_obj_set_scroll_dir(s_monitor_scroll, LV_DIR_VER);
-    lv_obj_set_scrollbar_mode(s_monitor_scroll, LV_SCROLLBAR_MODE_OFF);
-    lv_obj_set_style_pad_bottom(s_monitor_scroll, 8, 0);
+    lv_obj_set_scrollbar_mode(s_monitor_scroll, LV_SCROLLBAR_MODE_AUTO);
+    lv_obj_set_style_pad_bottom(s_monitor_scroll, 6, 0);
     lv_obj_add_flag(s_monitor_scroll, LV_OBJ_FLAG_HIDDEN);
-    static lv_point_precise_t separator_points[] = {{0, 0}, {512, 0}};
+
+    s_monitor_dashboard = page_ui_panel(s_monitor_scroll, 0, 0, 512, 346, CYBER_PANEL);
+    lv_obj_set_style_bg_opa(s_monitor_dashboard, LV_OPA_TRANSP, 0);
+    lv_obj_remove_flag(s_monitor_dashboard, LV_OBJ_FLAG_CLICKABLE);
+    s_monitor_gauge = lv_arc_create(s_monitor_dashboard);
+    lv_obj_set_pos(s_monitor_gauge, 4, 0);
+    lv_obj_set_size(s_monitor_gauge, 160, 160);
+    lv_arc_set_rotation(s_monitor_gauge, 135);
+    lv_arc_set_bg_angles(s_monitor_gauge, 0, 270);
+    lv_arc_set_range(s_monitor_gauge, 0, 100);
+    lv_arc_set_value(s_monitor_gauge, 0);
+    lv_obj_remove_style(s_monitor_gauge, NULL, LV_PART_KNOB);
+    lv_obj_remove_flag(s_monitor_gauge, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_arc_width(s_monitor_gauge, 10, LV_PART_MAIN);
+    lv_obj_set_style_arc_width(s_monitor_gauge, 10, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_color(s_monitor_gauge, lv_color_hex(CYBER_PURPEL), LV_PART_MAIN);
+    lv_obj_set_style_arc_opa(s_monitor_gauge, LV_OPA_40, LV_PART_MAIN);
+    lv_obj_set_style_arc_color(s_monitor_gauge, lv_color_hex(CYBER_YELLOW_GREEN), LV_PART_INDICATOR);
+    s_monitor_percent = settings_text(s_monitor_dashboard, "--%", 12, 48,
+        &lv_font_ShareTechMono1_50, CYBER_YELLOW_GREEN, 144, LV_TEXT_ALIGN_CENTER);
+    settings_text(s_monitor_dashboard, "BATTERY", 24, 101, &lv_font_ShareTechMono1_16,
+                  kSettingsMuted, 120, LV_TEXT_ALIGN_CENTER);
+    s_monitor_state = settings_text(s_monitor_dashboard, "--", 192, 30,
+        &lv_font_ShareTechMono1_28, CYBER_TEXT, 320);
+    s_monitor_stage = settings_text(s_monitor_dashboard, "--", 192, 70,
+        &lv_font_ShareTechMono1_16, kSettingsMuted, 320);
+
+    lv_obj_t *flow = page_ui_panel(s_monitor_dashboard, 0, 171, 512, 62, CYBER_BG);
+    s_monitor_source = settings_text(flow, "--", 16, 8, &lv_font_ShareTechMono1_20, CYBER_TEXT, 190);
+    s_monitor_source_voltage = settings_text(flow, "--", 16, 35, &lv_font_ShareTechMono1_16, kSettingsMuted, 190);
+    s_monitor_flow = settings_text(flow, LV_SYMBOL_RIGHT "  " LV_SYMBOL_RIGHT, 213, 19,
+        &lv_font_ShareTechMono1_20, CYBER_CYAN, 86, LV_TEXT_ALIGN_CENTER);
+    settings_text(flow, "DEVICE", 326, 8, &lv_font_ShareTechMono1_20, CYBER_TEXT, 170, LV_TEXT_ALIGN_RIGHT);
+    settings_text(flow, "T-PANEL P4", 326, 35, &lv_font_ShareTechMono1_16, kSettingsMuted, 170, LV_TEXT_ALIGN_RIGHT);
+    static const char *const metrics[] = {"BAT VOLTAGE", "BAT CURRENT", "BAT POWER"};
+    for (size_t i = 0; i < 3U; ++i)
+    {
+        const lv_coord_t x = static_cast<lv_coord_t>(i) * 176;
+        settings_text(s_monitor_dashboard, metrics[i], x, 254,
+                      &lv_font_ShareTechMono1_16, kSettingsMuted, 160);
+        s_monitor_metrics[i] = settings_text(s_monitor_dashboard, "--", x, 280,
+            &lv_font_ShareTechMono1_24, CYBER_TEXT, 160);
+    }
+    s_monitor_health = settings_text(s_monitor_dashboard, "--", 0, 324,
+        &lv_font_ShareTechMono1_16, kSettingsMuted, 512);
+    s_monitor_details_button = lv_button_create(s_settings_popup_body);
+    lv_obj_set_pos(s_monitor_details_button, 24, 434);
+    lv_obj_set_size(s_monitor_details_button, 512, 42);
+    settings_panel_style(s_monitor_details_button, CYBER_PANEL);
+    lv_obj_set_style_bg_opa(s_monitor_details_button, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_shadow_width(s_monitor_details_button, 0, 0);
+    lv_obj_set_style_bg_opa(s_monitor_details_button, LV_OPA_30, LV_STATE_PRESSED);
+    lv_obj_set_style_bg_color(s_monitor_details_button, lv_color_hex(CYBER_PURPEL), LV_STATE_PRESSED);
+    lv_obj_add_event_cb(s_monitor_details_button, settings_monitor_details_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *details_label = settings_text(s_monitor_details_button, "DETAILS  +", 0, 0,
+        &lv_font_ShareTechMono1_16, CYBER_YELLOW_GREEN);
+    lv_obj_center(details_label);
+    lv_obj_add_flag(s_monitor_details_button, LV_OBJ_FLAG_HIDDEN);
+    s_monitor_details = page_ui_panel(s_monitor_scroll, 0, 0, 512, 432, CYBER_BG);
+    lv_obj_remove_flag(s_monitor_details, LV_OBJ_FLAG_CLICKABLE);
     for (size_t index = 0; index < 12U; ++index)
     {
-        const lv_coord_t row_y = (lv_coord_t)index * 40;
-        s_monitor_names[index] = lv_label_create(s_monitor_scroll);
-        lv_obj_set_pos(s_monitor_names[index], 0, row_y);
-        lv_obj_set_size(s_monitor_names[index], 260, 32);
-        lv_obj_set_style_text_font(s_monitor_names[index], &lv_font_ShareTechMono1_20, 0);
-        lv_obj_set_style_text_color(s_monitor_names[index], lv_color_hex(CYBER_TEXT), 0);
-        lv_obj_set_style_text_align(s_monitor_names[index], LV_TEXT_ALIGN_LEFT, 0);
-        s_monitor_values[index] = lv_label_create(s_monitor_scroll);
-        lv_obj_set_pos(s_monitor_values[index], 276, row_y);
-        lv_obj_set_size(s_monitor_values[index], 236, 32);
-        lv_obj_set_style_text_font(s_monitor_values[index], &lv_font_ShareTechMono1_20, 0);
-        lv_obj_set_style_text_color(s_monitor_values[index], lv_color_hex(CYBER_YELLOW_GREEN), 0);
-        lv_obj_set_style_text_align(s_monitor_values[index], LV_TEXT_ALIGN_RIGHT, 0);
-        s_monitor_lines[index] = lv_line_create(s_monitor_scroll);
-        lv_obj_set_pos(s_monitor_lines[index], 0, row_y + 34);
-        lv_obj_set_size(s_monitor_lines[index], 512, 1);
-        lv_line_set_points(s_monitor_lines[index], separator_points, 2);
-        lv_obj_set_style_line_width(s_monitor_lines[index], 1, 0);
-        lv_obj_set_style_line_color(s_monitor_lines[index], lv_color_hex(CYBER_YELLOW_GREEN), 0);
-        lv_obj_set_style_line_opa(s_monitor_lines[index], LV_OPA_30, 0);
-        lv_obj_add_flag(s_monitor_lines[index], LV_OBJ_FLAG_HIDDEN);
-        lv_obj_add_flag(s_monitor_names[index], LV_OBJ_FLAG_HIDDEN);
-        lv_obj_add_flag(s_monitor_values[index], LV_OBJ_FLAG_HIDDEN);
+        const lv_coord_t row_y = static_cast<lv_coord_t>(index) * 36 + 8;
+        s_monitor_names[index] = settings_text(s_monitor_details, kPowerFields[index], 12, row_y,
+            &lv_font_ShareTechMono1_16, kSettingsMuted, 224);
+        s_monitor_values[index] = settings_text(s_monitor_details, "--", 242, row_y,
+            &lv_font_ShareTechMono1_16, CYBER_TEXT, 258, LV_TEXT_ALIGN_RIGHT);
     }
-    s_charger_toggle = settings_button(s_settings_popup_body, "CHARGER OFF", 24, 486, 512, 48,
-                                       settings_charger_toggle_cb, NULL, CYBER_GREEN);
+    lv_obj_add_flag(s_monitor_details, LV_OBJ_FLAG_HIDDEN);
+    s_charger_toggle = settings_button(s_settings_popup_body, "CHARGER ON / DISABLE", 24, 486, 512, 48,
+                                       settings_charger_toggle_cb, NULL, CYBER_YELLOW_GREEN);
     lv_obj_add_flag(s_charger_toggle, LV_OBJ_FLAG_HIDDEN);
     static lv_point_precise_t check_separator_points[] = {{0, 0}, {512, 0}};
     for (std::size_t index = 0; index < kCheckUiCount; ++index)
@@ -1358,24 +1704,85 @@ static void settings_popup_create(lv_obj_t *root)
         lv_obj_add_flag(s_check_values[index], LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_check_lines[index], LV_OBJ_FLAG_HIDDEN);
     }
-    for (size_t index = 0; index < 8U; ++index)
+    s_sd_content = lv_obj_create(s_settings_popup_body);
+    lv_obj_set_pos(s_sd_content, 24, 72);
+    lv_obj_set_size(s_sd_content, 512, 324);
+    settings_panel_style(s_sd_content, CYBER_PANEL);
+    lv_obj_set_style_bg_opa(s_sd_content, LV_OPA_TRANSP, 0);
+    lv_obj_add_flag(s_sd_content, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(s_sd_content, LV_OBJ_FLAG_SCROLL_CHAIN);
+    lv_obj_set_scroll_dir(s_sd_content, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(s_sd_content, LV_SCROLLBAR_MODE_AUTO);
+    lv_obj_add_flag(s_sd_content, LV_OBJ_FLAG_HIDDEN);
+    s_sd_dashboard = page_ui_panel(s_sd_content, 0, 0, 512, 320, CYBER_PANEL);
+    lv_obj_set_style_bg_opa(s_sd_dashboard, LV_OPA_TRANSP, 0);
+    lv_obj_remove_flag(s_sd_dashboard, LV_OBJ_FLAG_CLICKABLE);
+
+    static const lv_point_precise_t card_outline[] = {
+        {2, 2}, {94, 2}, {134, 42}, {134, 170}, {2, 170}, {2, 2}};
+    s_sd_card_outline = lv_line_create(s_sd_dashboard);
+    lv_line_set_points(s_sd_card_outline, card_outline, 6);
+    lv_obj_set_pos(s_sd_card_outline, 6, 4);
+    lv_obj_set_style_line_width(s_sd_card_outline, 3, 0);
+    lv_obj_set_style_line_color(s_sd_card_outline, lv_color_hex(CYBER_YELLOW_GREEN), 0);
+    for (lv_coord_t i = 0; i < 5; ++i)
     {
-        const lv_coord_t row_y = 74 + (lv_coord_t)index * 40;
-        s_sd_info_names[index] = lv_label_create(s_settings_popup_body);
-        lv_obj_set_pos(s_sd_info_names[index], 24, row_y);
-        lv_obj_set_size(s_sd_info_names[index], 220, 32);
-        lv_obj_set_style_text_font(s_sd_info_names[index], &lv_font_ShareTechMono1_20, 0);
-        lv_obj_set_style_text_color(s_sd_info_names[index], lv_color_hex(CYBER_TEXT), 0);
-        lv_obj_set_style_text_align(s_sd_info_names[index], LV_TEXT_ALIGN_LEFT, 0);
-        s_sd_info_values[index] = lv_label_create(s_settings_popup_body);
-        lv_obj_set_pos(s_sd_info_values[index], 252, row_y);
-        lv_obj_set_size(s_sd_info_values[index], 284, 32);
-        lv_obj_set_style_text_font(s_sd_info_values[index], &lv_font_ShareTechMono1_20, 0);
-        lv_obj_set_style_text_color(s_sd_info_values[index], lv_color_hex(CYBER_GREEN), 0);
-        lv_obj_set_style_text_align(s_sd_info_values[index], LV_TEXT_ALIGN_RIGHT, 0);
-        lv_obj_add_flag(s_sd_info_names[index], LV_OBJ_FLAG_HIDDEN);
-        lv_obj_add_flag(s_sd_info_values[index], LV_OBJ_FLAG_HIDDEN);
+        lv_obj_t *contact = page_ui_panel(s_sd_dashboard, 22 + i * 14, 22, 8, 28, CYBER_YELLOW_GREEN);
+        lv_obj_set_style_radius(contact, 1, 0);
+        lv_obj_remove_flag(contact, LV_OBJ_FLAG_CLICKABLE);
     }
+    settings_text(s_sd_dashboard, "SD", 18, 72, &lv_font_ShareTechMono1_50,
+                  CYBER_TEXT, 112, LV_TEXT_ALIGN_CENTER);
+    settings_text(s_sd_dashboard, "STORAGE", 18, 133, &lv_font_ShareTechMono1_12,
+                  kSettingsMuted, 112, LV_TEXT_ALIGN_CENTER);
+    settings_text(s_sd_dashboard, "TOTAL CAPACITY", 184, 8,
+                  &lv_font_ShareTechMono1_16, kSettingsMuted);
+    s_sd_capacity = settings_text(s_sd_dashboard, "--", 184, 32,
+        &lv_font_ShareTechMono1_50, CYBER_YELLOW_GREEN, 328);
+    s_sd_name = settings_text(s_sd_dashboard, "--", 184, 98,
+        &lv_font_ShareTechMono1_24, CYBER_TEXT, 328);
+    s_sd_type = settings_text(s_sd_dashboard, "--", 184, 132,
+        &lv_font_ShareTechMono1_16, kSettingsMuted, 328);
+    lv_obj_t *sd_path = page_ui_panel(s_sd_dashboard, 0, 192, 512, 62, CYBER_BG);
+    lv_obj_remove_flag(sd_path, LV_OBJ_FLAG_CLICKABLE);
+    settings_text(sd_path, LV_SYMBOL_SD_CARD, 16, 18, &lv_font_ShareTechMono1_24, CYBER_YELLOW_GREEN);
+    settings_text(sd_path, "SD CARD", 54, 21, &lv_font_ShareTechMono1_20, CYBER_TEXT, 140);
+    s_sd_flow = settings_text(sd_path, "--", 210, 21, &lv_font_ShareTechMono1_20,
+        CYBER_YELLOW_GREEN, 90, LV_TEXT_ALIGN_CENTER);
+    s_sd_target = settings_text(sd_path, "--", 310, 21, &lv_font_ShareTechMono1_20,
+        CYBER_TEXT, 186, LV_TEXT_ALIGN_RIGHT);
+    s_sd_access = settings_text(s_sd_dashboard, "--", 0, 272,
+        &lv_font_ShareTechMono1_24, CYBER_TEXT, 512);
+    s_sd_note = settings_text(s_sd_dashboard, "--", 0, 304,
+        &lv_font_ShareTechMono1_16, kSettingsMuted, 512);
+
+    s_sd_details = page_ui_panel(s_sd_content, 0, 0, 512, 308, CYBER_BG);
+    lv_obj_remove_flag(s_sd_details, LV_OBJ_FLAG_CLICKABLE);
+    for (size_t index = 0; index < 7U; ++index)
+    {
+        const lv_coord_t row_y = 12 + static_cast<lv_coord_t>(index) * 42;
+        settings_text(s_sd_details, kSdFields[index], 12, row_y,
+            &lv_font_ShareTechMono1_16, kSettingsMuted, 180);
+        s_sd_info_values[index] = settings_text(s_sd_details, "--", 198, row_y,
+            &lv_font_ShareTechMono1_20, CYBER_TEXT, 302, LV_TEXT_ALIGN_RIGHT);
+    }
+    lv_obj_add_flag(s_sd_details, LV_OBJ_FLAG_HIDDEN);
+    s_sd_error = settings_text(s_settings_popup_body, "", 24, 400,
+        &lv_font_ShareTechMono1_16, CYBER_MAGENTA, 512);
+    lv_obj_add_flag(s_sd_error, LV_OBJ_FLAG_HIDDEN);
+    s_sd_details_button = lv_button_create(s_settings_popup_body);
+    lv_obj_set_pos(s_sd_details_button, 24, 434);
+    lv_obj_set_size(s_sd_details_button, 512, 42);
+    settings_panel_style(s_sd_details_button, CYBER_PANEL);
+    lv_obj_set_style_bg_opa(s_sd_details_button, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_shadow_width(s_sd_details_button, 0, 0);
+    lv_obj_set_style_bg_opa(s_sd_details_button, LV_OPA_30, LV_STATE_PRESSED);
+    lv_obj_set_style_bg_color(s_sd_details_button, lv_color_hex(CYBER_PURPEL), LV_STATE_PRESSED);
+    lv_obj_add_event_cb(s_sd_details_button, settings_sd_details_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *sd_details_label = settings_text(s_sd_details_button, "DETAILS  +", 0, 0,
+        &lv_font_ShareTechMono1_16, CYBER_YELLOW_GREEN);
+    lv_obj_center(sd_details_label);
+    lv_obj_add_flag(s_sd_details_button, LV_OBJ_FLAG_HIDDEN);
     static lv_point_precise_t ship_separator_points[] = {{0, 0}, {512, 0}};
     for (std::uint8_t index = 0; index < kFlowUiCapacity; ++index)
     {
@@ -1404,15 +1811,14 @@ static void settings_popup_create(lv_obj_t *root)
         lv_obj_add_flag(s_ship_steps[index], LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_ship_lines[index], LV_OBJ_FLAG_HIDDEN);
     }
-    s_sd_msc_toggle = settings_button(s_settings_popup_body, "MSC OFF", 24, 410, 512, 48,
+    s_sd_msc_toggle = settings_button(s_settings_popup_body, "USB MSC OFF / ENABLE", 24, 486, 512, 48,
                                       settings_sd_msc_toggle_cb, NULL, CYBER_YELLOW);
     lv_obj_add_flag(s_sd_msc_toggle, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_align(s_sd_msc_toggle, LV_ALIGN_BOTTOM_MID, 0, -16);
 
     s_settings_popup_yes = settings_button(s_settings_popup_body, "YES", 24, 350, 204, 48,
                                            settings_popup_yes_cb, NULL, CYBER_GREEN);
     s_settings_popup_no = settings_button(s_settings_popup_body, "NO", 272, 350, 204, 48,
-                                          settings_popup_close_cb, NULL, CYBER_MAGENTA);
+                                          settings_popup_no_cb, NULL, CYBER_MAGENTA);
     s_settings_popup_alt = settings_button(s_settings_popup_body, "CLOSE", 272, 350, 204, 48,
                                            settings_popup_close_cb, NULL, CYBER_MAGENTA);
     lv_obj_add_flag(s_settings_popup_alt, LV_OBJ_FLAG_HIDDEN);
@@ -1420,7 +1826,7 @@ static void settings_popup_create(lv_obj_t *root)
     s_wifi_toggle = settings_button(s_settings_popup_body, "WIFI ON", 24, 486, 512, 48,
                                     settings_wifi_toggle_cb, NULL, CYBER_YELLOW_GREEN);
     s_bluetooth_toggle = settings_button(s_settings_popup_body, "BLE ON", 24, 486, 512, 48,
-                                         settings_bluetooth_toggle_cb, NULL, CYBER_MAGENTA);
+                                         settings_bluetooth_toggle_cb, NULL, CYBER_YELLOW_GREEN);
     lv_obj_add_flag(s_bluetooth_toggle, LV_OBJ_FLAG_HIDDEN);
     s_wifi_scan = settings_button(s_settings_popup_body, "SCAN", 24, 382, 512, 48,
                                   settings_wifi_scan_cb, NULL, CYBER_YELLOW_GREEN);
@@ -1429,10 +1835,16 @@ static void settings_popup_create(lv_obj_t *root)
     s_wifi_close = settings_button(s_settings_popup_body, "CLOSE", 368, 490, 168, 48,
                                    settings_popup_close_cb, NULL, CYBER_MAGENTA);
     lv_obj_add_flag(s_wifi_close, LV_OBJ_FLAG_HIDDEN);
+    // The shared button style has no disabled appearance; dim the whole action,
+    // including its label and corner brackets, while a radio action is unavailable.
+    lv_obj_set_style_opa(s_wifi_scan, LV_OPA_30, LV_STATE_DISABLED);
+    lv_obj_set_style_opa(s_wifi_connect, LV_OPA_30, LV_STATE_DISABLED);
     s_wifi_ssid = lv_textarea_create(s_settings_popup_body);
     lv_obj_set_size(s_wifi_ssid, 512, 48);
     lv_obj_set_pos(s_wifi_ssid, 24, 72);
     lv_textarea_set_placeholder_text(s_wifi_ssid, "SSID");
+    lv_textarea_set_one_line(s_wifi_ssid, true);
+    lv_textarea_set_max_length(s_wifi_ssid, 32);
     lv_obj_set_style_text_font(s_wifi_ssid, &lv_font_ShareTechMono1_16, 0);
     lv_obj_set_style_text_color(s_wifi_ssid, lv_color_hex(CYBER_YELLOW_GREEN), 0);
     lv_obj_set_style_border_width(s_wifi_ssid, 0, 0);
@@ -1448,6 +1860,8 @@ static void settings_popup_create(lv_obj_t *root)
     lv_obj_set_size(s_wifi_password, 512, 48);
     lv_obj_set_pos(s_wifi_password, 24, 128);
     lv_textarea_set_placeholder_text(s_wifi_password, "PASSWORD");
+    lv_textarea_set_one_line(s_wifi_password, true);
+    lv_textarea_set_max_length(s_wifi_password, 64);
     lv_textarea_set_password_mode(s_wifi_password, true);
     lv_obj_set_style_text_font(s_wifi_password, &lv_font_ShareTechMono1_16, 0);
     lv_obj_set_style_text_color(s_wifi_password, lv_color_hex(CYBER_YELLOW_GREEN), 0);
@@ -1479,22 +1893,10 @@ static void settings_popup_create(lv_obj_t *root)
     s_wifi_keyboard = lv_keyboard_create(root);
     lv_obj_add_flag(s_wifi_keyboard, LV_OBJ_FLAG_FLOATING);
     lv_obj_remove_flag(s_wifi_keyboard, LV_OBJ_FLAG_SCROLL_CHAIN);
-    const lv_style_selector_t keyboard_pressed = static_cast<lv_style_selector_t>(
-        static_cast<uint32_t>(LV_PART_ITEMS) |
-        static_cast<uint32_t>(LV_STATE_PRESSED));
-    lv_obj_set_size(s_wifi_keyboard, 720, 360);
-    /* Anchor the keyboard to the bottom so its top edge starts at the
-     * vertical center of the 720x720 display. */
-    lv_obj_align(s_wifi_keyboard, LV_ALIGN_BOTTOM_MID, 0, 0);
-    lv_obj_set_style_bg_color(s_wifi_keyboard, lv_color_hex(CYBER_BG), LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(s_wifi_keyboard, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_set_style_bg_color(s_wifi_keyboard, lv_color_hex(CYBER_PANEL), LV_PART_ITEMS);
-    lv_obj_set_style_bg_opa(s_wifi_keyboard, LV_OPA_40,
-                            keyboard_pressed);
-    lv_obj_set_style_text_color(s_wifi_keyboard, lv_color_hex(CYBER_TEXT), LV_PART_ITEMS);
-    lv_obj_set_style_text_font(s_wifi_keyboard, &lv_font_ShareTechMono1_16, LV_PART_ITEMS);
-    lv_obj_set_style_border_width(s_wifi_keyboard, 0, LV_PART_ITEMS);
-    lv_obj_set_style_radius(s_wifi_keyboard, 0, LV_PART_ITEMS);
+    lv_obj_set_size(s_wifi_keyboard, 720, 360 - PAGE_UI_BOTTOM_MARGIN);
+    /* Keep the keyboard top at mid-screen and reserve the bottom margin. */
+    lv_obj_align(s_wifi_keyboard, LV_ALIGN_BOTTOM_MID, 0, -PAGE_UI_BOTTOM_MARGIN);
+    page_ui_apply_keyboard_style(s_wifi_keyboard);
     lv_obj_add_event_cb(s_wifi_keyboard, settings_wifi_keyboard_event_cb, LV_EVENT_READY, NULL);
     lv_obj_add_event_cb(s_wifi_keyboard, settings_wifi_keyboard_event_cb, LV_EVENT_CANCEL, NULL);
     lv_obj_add_flag(s_wifi_keyboard, LV_OBJ_FLAG_HIDDEN);
@@ -1512,50 +1914,115 @@ static void settings_page_create(Page *page)
     lv_obj_set_scroll_dir(page->root, LV_DIR_NONE);
     lv_obj_scroll_to_y(page->root, 0, LV_ANIM_OFF);
 
-    lv_obj_t *connection = settings_category(page->root, "CONNECTION", 70, 180, CYBER_CYAN);
-    settings_button(connection, "WIFI", 18, 52, 628, 52, settings_connection_cb,
-                    (void *)"WIFI", CYBER_CYAN);
-    settings_button(connection, "BLUETOOTH", 18, 112, 628, 52, settings_connection_cb,
-                    (void *)"BT", CYBER_MAGENTA);
+    page_ui_header(page, "SETTINGS", "T-PANEL / P4");
+    settings_section(page->root, "CONNECTION", 128, 156);
 
-    lv_obj_t *monitor = settings_category(page->root, "MONITOR", 270, 120, CYBER_GREEN);
-    settings_button(monitor, "CHARGE / BATTERY STATUS", 18, 52, 628, 52,
-                    settings_monitor_cb, NULL, CYBER_GREEN);
+    lv_obj_t *wifi = settings_card(page->root, 28, 160, 324, 110,
+                                    settings_connection_cb, (void *)"WIFI", CYBER_PURPEL);
+    settings_text(wifi, LV_SYMBOL_WIFI, 18, 19, &lv_font_ShareTechMono1_28, CYBER_YELLOW_GREEN);
+    settings_text(wifi, "WI-FI", 64, 16, &lv_font_ShareTechMono1_28, CYBER_TEXT);
+    s_overview_wifi_state = settings_text(wifi, "OFF", 260, 20,
+                                          &lv_font_ShareTechMono1_16, CYBER_YELLOW_GREEN,
+                                          44, LV_TEXT_ALIGN_RIGHT);
+    s_overview_wifi = settings_text(wifi, "NOT CONNECTED", 20, 68,
+                                    &lv_font_ShareTechMono1_20, kSettingsMuted, 256);
+    settings_text(wifi, LV_SYMBOL_RIGHT, 294, 70, &lv_font_ShareTechMono1_16, CYBER_YELLOW_GREEN);
 
-    lv_obj_t *system = settings_category(page->root, "SYSTEM", 400, 260, CYBER_YELLOW);
-    // Scroll only the options, keeping the category title and frame fixed.
-    lv_obj_t *system_options = page_ui_panel(system, 12, 48, 640, 196, CYBER_PANEL);
-    settings_panel_style(system_options, CYBER_PANEL);
-    lv_obj_add_flag(system_options, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_remove_flag(system_options, LV_OBJ_FLAG_SCROLL_CHAIN);
-    lv_obj_set_scroll_dir(system_options, LV_DIR_VER);
-    lv_obj_set_scrollbar_mode(system_options, LV_SCROLLBAR_MODE_OFF);
-    lv_obj_set_style_pad_bottom(system_options, 4, 0);
-    settings_button(system_options, "SD-MSC", 6, 4, 628, 52, settings_sd_msc_cb,
-                    NULL, CYBER_YELLOW);
-    settings_button(system_options, "DISPLAY BRIGHTNESS", 6, 64, 628, 52,
-                    settings_brightness_open_cb, NULL, CYBER_YELLOW);
-    settings_button(system_options, "SHUTDOWN", 6, 124, 628, 52, settings_system_cb,
-                    (void *)(uintptr_t)SETTINGS_ACTION_SHIP, CYBER_YELLOW);
-    settings_button(system_options, "LIGHT SLEEP", 6, 184, 628, 52, settings_system_cb,
-                    (void *)(uintptr_t)SETTINGS_ACTION_LIGHT_SLEEP, CYBER_YELLOW);
-    settings_button(system_options, "CHECK", 6, 244, 628, 52, settings_system_cb,
-                    (void *)(uintptr_t)SETTINGS_ACTION_CHECK, CYBER_YELLOW);
+    lv_obj_t *bluetooth = settings_card(page->root, 368, 160, 324, 110,
+                                         settings_connection_cb, (void *)"BT");
+    s_overview_bluetooth_icon = settings_text(bluetooth, LV_SYMBOL_BLUETOOTH, 18, 20,
+                                              &lv_font_ShareTechMono1_28, CYBER_YELLOW_GREEN);
+    settings_text(bluetooth, "BLUETOOTH", 62, 16, &lv_font_ShareTechMono1_24, CYBER_TEXT);
+    s_overview_bluetooth = settings_text(bluetooth, "NOT CONNECTED", 20, 68,
+                                          &lv_font_ShareTechMono1_16, kSettingsMuted, 206);
+    s_overview_bluetooth_state = settings_text(bluetooth, "OFF", 228, 68,
+                                               &lv_font_ShareTechMono1_20, kSettingsMuted,
+                                               44, LV_TEXT_ALIGN_RIGHT);
+    settings_text(bluetooth, LV_SYMBOL_RIGHT, 294, 70, &lv_font_ShareTechMono1_16, kSettingsMuted);
 
-    lv_obj_t *footer_fw = page_ui_label(page->root,
-                                     "FW  v1.0.0",
-                                     &lv_font_ShareTechMono1_16, CYBER_MUTED);
-    lv_obj_set_pos(footer_fw, 28, 684);
-    lv_obj_t *footer_hw = page_ui_label(page->root,
-                                     "HW  T-PANEL-P4-STANDARD",
-                                     &lv_font_ShareTechMono1_16, CYBER_MUTED);
-    lv_obj_align(footer_hw, LV_ALIGN_TOP_RIGHT, -28, 684);
+    lv_obj_t *display = settings_card(page->root, 28, 288, 664, 116, NULL, NULL, CYBER_YELLOW_GREEN);
+    lv_obj_t *sun = page_ui_panel(display, 18, 18, 32, 32, CYBER_BG);
+    lv_obj_set_style_bg_opa(sun, LV_OPA_TRANSP, 0);
+    lv_obj_remove_flag(sun, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(sun, LV_OBJ_FLAG_GESTURE_BUBBLE);
+    lv_obj_add_event_cb(sun, settings_display_icon_draw_cb, LV_EVENT_DRAW_MAIN, NULL);
+    settings_text(display, "DISPLAY BRIGHTNESS", 64, 16, &lv_font_ShareTechMono1_24, CYBER_TEXT);
+    s_brightness_value = settings_text(display, "--%", 526, 10, &lv_font_ShareTechMono1_32,
+                                        CYBER_YELLOW_GREEN, 118, LV_TEXT_ALIGN_RIGHT);
+    settings_text(display, "MIN", 20, 74, &lv_font_ShareTechMono1_16, kSettingsMuted);
+    settings_text(display, "MAX", 612, 74, &lv_font_ShareTechMono1_16, kSettingsMuted);
+    s_brightness_slider = lv_slider_create(display);
+    lv_obj_set_pos(s_brightness_slider, 68, 78);
+    lv_obj_set_size(s_brightness_slider, 528, 8);
+    lv_slider_set_range(s_brightness_slider, 0, 100);
+    lv_obj_set_ext_click_area(s_brightness_slider, 18);
+    // A horizontal brightness drag must not trigger the page's return gesture.
+    lv_obj_remove_flag(s_brightness_slider, LV_OBJ_FLAG_GESTURE_BUBBLE);
+    lv_obj_set_style_bg_color(s_brightness_slider, lv_color_hex(CYBER_PURPEL), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(s_brightness_slider, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_radius(s_brightness_slider, 0, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(s_brightness_slider, lv_color_hex(CYBER_YELLOW_GREEN), LV_PART_INDICATOR);
+    lv_obj_set_style_bg_opa(s_brightness_slider, LV_OPA_COVER, LV_PART_INDICATOR);
+    lv_obj_set_style_radius(s_brightness_slider, 0, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(s_brightness_slider, lv_color_hex(CYBER_YELLOW_GREEN), LV_PART_KNOB);
+    lv_obj_set_style_radius(s_brightness_slider, 0, LV_PART_KNOB);
+    lv_obj_set_style_pad_hor(s_brightness_slider, 4, LV_PART_KNOB);
+    lv_obj_set_style_pad_ver(s_brightness_slider, 11, LV_PART_KNOB);
+    lv_obj_add_event_cb(s_brightness_slider, settings_brightness_changed_cb, LV_EVENT_VALUE_CHANGED, NULL);
+    settings_brightness_refresh();
+
+    lv_obj_t *monitor = settings_card(page->root, 28, 422, 664, 70, settings_monitor_cb, NULL);
+    settings_text(monitor, LV_SYMBOL_BATTERY_FULL, 18, 23, &lv_font_ShareTechMono1_24, CYBER_YELLOW_GREEN);
+    settings_text(monitor, "POWER MONITOR", 64, 10, &lv_font_ShareTechMono1_24, CYBER_TEXT);
+    settings_text(monitor, "CHARGE / BATTERY STATUS", 64, 39, &lv_font_ShareTechMono1_16, kSettingsMuted);
+    s_overview_battery = settings_text(monitor, "--%", 510, 10, &lv_font_ShareTechMono1_28,
+                                       CYBER_YELLOW_GREEN, 102, LV_TEXT_ALIGN_RIGHT);
+    s_overview_power = settings_text(monitor, "UNAVAILABLE", 450, 41, &lv_font_ShareTechMono1_16,
+                                     kSettingsMuted, 162, LV_TEXT_ALIGN_RIGHT);
+    settings_text(monitor, LV_SYMBOL_RIGHT, 638, 28, &lv_font_ShareTechMono1_16, kSettingsMuted);
+
+    settings_section(page->root, "SYSTEM", 510, 112);
+    lv_obj_t *msc = settings_action_card(page->root, "SD-MSC", LV_SYMBOL_SD_CARD, 28, 544,
+                                          settings_sd_msc_cb, NULL, CYBER_TEXT);
+    lv_obj_add_flag(lv_obj_get_child(msc, 2), LV_OBJ_FLAG_HIDDEN);
+    s_overview_msc = settings_text(msc, "OFF", 260, 18, &lv_font_ShareTechMono1_16,
+                                   kSettingsMuted, 44, LV_TEXT_ALIGN_RIGHT);
+    settings_action_card(page->root, "HARDWARE CHECK", LV_SYMBOL_OK, 368, 544,
+                          settings_system_cb, (void *)(uintptr_t)SETTINGS_ACTION_CHECK, CYBER_TEXT);
+    lv_obj_t *sleep = settings_action_card(page->root, "SLEEP", LV_SYMBOL_POWER, 28, 610,
+                                           settings_system_cb, (void *)(uintptr_t)SETTINGS_ACTION_SLEEP_MODE, CYBER_TEXT);
+    lv_obj_set_style_text_color(lv_obj_get_child(sleep, 0), lv_color_hex(CYBER_YELLOW_GREEN), 0);
+    settings_action_card(page->root, "SHUTDOWN", LV_SYMBOL_POWER, 368, 610,
+                          settings_system_cb, (void *)(uintptr_t)SETTINGS_ACTION_SHIP, CYBER_MAGENTA);
+    lv_obj_t *footer_rule = page_ui_panel(page->root, 28, 720 - PAGE_UI_BOTTOM_MARGIN - 30,
+                                          664, 1, CYBER_PURPEL);
+    settings_panel_style(footer_rule, CYBER_PURPEL);
+    lv_obj_remove_flag(footer_rule, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_t *firmware = settings_text(page->root, "FW v1.0.0", 0, 0,
+                                       &lv_font_ShareTechMono1_16, kSettingsMuted);
+    lv_obj_align(firmware, LV_ALIGN_BOTTOM_LEFT, 28, -PAGE_UI_BOTTOM_MARGIN);
+    lv_obj_t *hardware = settings_text(page->root, "HW T-PANEL-P4-STANDARD", 0, 0,
+                                       &lv_font_ShareTechMono1_16, kSettingsMuted,
+                                       292, LV_TEXT_ALIGN_RIGHT);
+    lv_obj_align(hardware, LV_ALIGN_BOTTOM_RIGHT, -28, -PAGE_UI_BOTTOM_MARGIN);
     settings_popup_create(page->root);
+    settings_overview_refresh(NULL);
+    s_overview_timer = lv_timer_create(settings_overview_refresh, 1000, NULL);
 }
 
 static void settings_page_destroy(Page *page)
 {
     (void)page;
+    lv_timer_t **timers[] = {&s_overview_timer, &s_wifi_status_timer,
+                             &s_bluetooth_status_timer, &s_wifi_scan_timer};
+    for (lv_timer_t **timer : timers)
+    {
+        if (*timer != NULL)
+        {
+            lv_timer_del(*timer);
+            *timer = NULL;
+        }
+    }
     if (s_ship_refresh_timer != NULL)
     {
         lv_timer_del(s_ship_refresh_timer);
@@ -1567,6 +2034,9 @@ static void settings_page_destroy(Page *page)
         s_monitor_timer = NULL;
     }
     s_settings_popup = NULL;
+    s_overview_bluetooth_icon = NULL;
+    s_brightness_slider = NULL;
+    s_brightness_value = NULL;
 }
 
 static void settings_page_leave(Page *page)

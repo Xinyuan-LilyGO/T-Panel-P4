@@ -11,6 +11,9 @@ extern "C" esp_err_t factory_ui_start(void)
     record_page_register();
     camera_page_register();
     lora_page_register();
+    weather_page_register();
+    ble_radar_page_register();
+    calculator_page_register();
     file_page_register();
     settings_page_register();
     if (ui_init() != RT_EOK)

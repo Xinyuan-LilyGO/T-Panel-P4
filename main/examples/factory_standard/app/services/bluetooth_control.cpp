@@ -1,4 +1,5 @@
 #include "bluetooth_control.h"
+#include "ble_radar_model.hpp"
 
 #include "service_context.hpp"
 
@@ -6,13 +7,16 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 
 #include <esp_log.h>
 #include <esp_hosted.h>
+#include <esp_timer.h>
 
 #include <nimble/nimble_port.h>
 #include <nimble/nimble_port_freertos.h>
 #include <host/ble_hs.h>
+#include <host/ble_hs_adv.h>
 #include <host/ble_uuid.h>
 #include <host/util/util.h>
 #include <services/gap/ble_svc_gap.h>
@@ -42,6 +46,12 @@ std::atomic<bool> s_rssi_valid{false};
 std::atomic<int> s_rssi_dbm{0};
 std::atomic<bool> s_peer_valid{false};
 std::atomic<std::uint64_t> s_peer_address{0};
+std::atomic<bool> s_scan_active{false};
+// UI settings and scanner startup can run on different tasks. Serialize host
+// lifetime with discovery commands; stop_host also calls scan_stop.
+std::recursive_mutex s_control_mutex;
+std::mutex s_scan_mutex;
+factory::ble_radar::Model s_scan_model;
 std::uint8_t s_own_addr_type{};
 std::uint16_t s_characteristic_value_handle{};
 
@@ -106,6 +116,26 @@ void clear_peer()
     s_peer_address.store(0);
 }
 
+std::uint32_t scan_now_ms()
+{
+    return static_cast<std::uint32_t>(esp_timer_get_time() / 1000ULL);
+}
+
+int scan_gap_event(ble_gap_event *event, void *)
+{
+    if (event == nullptr) return 0;
+    if (event->type == BLE_GAP_EVENT_DISC && s_scan_active.load())
+    {
+        const auto name = factory::ble_radar::advertised_name(event->disc.data, event->disc.length_data);
+        std::lock_guard<std::mutex> lock(s_scan_mutex);
+        s_scan_model.observe(event->disc.addr.val, event->disc.addr.type, event->disc.rssi,
+                             name.data, name.length, name.complete, scan_now_ms());
+    }
+    else if (event->type == BLE_GAP_EVENT_DISC_COMPLETE)
+        s_scan_active.store(false);
+    return 0;
+}
+
 int gap_event(ble_gap_event *event, void *)
 {
     if (event == nullptr)
@@ -165,6 +195,11 @@ void host_on_reset(int reason)
     s_advertising.store(false);
     s_connection_handle.store(BLE_HS_CONN_HANDLE_NONE);
     s_rssi_valid.store(false);
+    s_scan_active.store(false);
+    {
+        std::lock_guard<std::mutex> lock(s_scan_mutex);
+        s_scan_model.clear();
+    }
     clear_peer();
 }
 
@@ -269,6 +304,11 @@ esp_err_t start_host()
     s_advertising.store(false);
     s_connection_handle.store(BLE_HS_CONN_HANDLE_NONE);
     s_rssi_valid.store(false);
+    s_scan_active.store(false);
+    {
+        std::lock_guard<std::mutex> lock(s_scan_mutex);
+        s_scan_model.clear();
+    }
     clear_peer();
     s_host_initialized.store(true);
     nimble_port_freertos_init(host_task);
@@ -281,6 +321,7 @@ esp_err_t stop_host()
     if (!s_host_initialized.exchange(false))
         return ESP_OK;
 
+    (void)bluetooth_control_scan_stop();
     s_connected.store(false);
     s_advertising.store(false);
     s_connection_handle.store(BLE_HS_CONN_HANDLE_NONE);
@@ -313,10 +354,12 @@ extern "C" esp_err_t bluetooth_control_get_status(char *buffer, size_t buffer_si
 
     if (!bluetooth_control_is_enabled())
         std::snprintf(buffer, buffer_size, "BLE OFF");
+    else if (s_scan_active.load())
+        std::snprintf(buffer, buffer_size, s_connected.load() ? "BLE CONNECTED / SCAN" : "BLE SCANNING");
     else if (s_connected.load())
-        std::snprintf(buffer, buffer_size, "BLE ON // CONNECTED");
+        std::snprintf(buffer, buffer_size, "BLE CONNECTED");
     else if (s_advertising.load())
-        std::snprintf(buffer, buffer_size, "BLE ON // ADVERTISING");
+        std::snprintf(buffer, buffer_size, "BLE ADVERTISING");
     else
         std::snprintf(buffer, buffer_size, "BLE ON");
     return ESP_OK;
@@ -324,12 +367,15 @@ extern "C" esp_err_t bluetooth_control_get_status(char *buffer, size_t buffer_si
 
 extern "C" esp_err_t bluetooth_control_set_enabled(bool enabled)
 {
+    std::lock_guard<std::recursive_mutex> lock(s_control_mutex);
     auto *connectivity = radio();
     if (connectivity == nullptr || !connectivity->isInitialized())
         return ESP_ERR_INVALID_STATE;
 
     const bool current = bluetooth_control_is_enabled();
-    if (enabled == current)
+    if (enabled && current)
+        return start_host();
+    if (!enabled && !current)
         return ESP_OK;
 
     if (enabled)
@@ -411,4 +457,62 @@ extern "C" esp_err_t bluetooth_control_get_info(bluetooth_control_info_t *info)
         info->rssi_dbm = s_rssi_dbm.load();
     }
     return ESP_OK;
+}
+
+extern "C" esp_err_t bluetooth_control_scan_start(void)
+{
+    std::lock_guard<std::recursive_mutex> lock(s_control_mutex);
+    if (!bluetooth_control_is_enabled() || !s_host_initialized.load())
+        return ESP_ERR_INVALID_STATE;
+    if (s_scan_active.load())
+        return ESP_OK;
+
+    if (!ble_hs_synced())
+        return ESP_ERR_NOT_FINISHED;
+    ble_gap_disc_params params{};
+    params.passive = 0; // Active scan also obtains names in scan responses.
+    params.itvl = 160; // 100 ms interval, 50 ms window; leave airtime for Wi-Fi.
+    params.window = 80;
+    params.filter_duplicates = 0; // Repeated reports are required for RSSI trends.
+    s_scan_active.store(true);
+    const int rc = ble_gap_disc(s_own_addr_type, BLE_HS_FOREVER, &params,
+                                scan_gap_event, nullptr);
+    if (rc != 0)
+    {
+        s_scan_active.store(false);
+        ESP_LOGE(kTag, "BLE discovery start failed, rc=%d", rc);
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
+extern "C" esp_err_t bluetooth_control_scan_stop(void)
+{
+    std::lock_guard<std::recursive_mutex> lock(s_control_mutex);
+    if (!s_scan_active.exchange(false))
+        return ESP_OK;
+    const int rc = ble_gap_disc_cancel();
+    if (rc == 0 || rc == BLE_HS_EALREADY) return ESP_OK;
+    s_scan_active.store(ble_gap_disc_active() != 0);
+    return ESP_FAIL;
+}
+
+extern "C" bool bluetooth_control_scan_is_active(void)
+{
+    return s_scan_active.load();
+}
+
+extern "C" size_t bluetooth_control_scan_get_results(bluetooth_scan_result_t *results,
+                                                       size_t max_count)
+{
+    if (results == nullptr || max_count == 0U)
+        return 0U;
+    std::lock_guard<std::mutex> lock(s_scan_mutex);
+    return s_scan_model.read(results, max_count);
+}
+
+extern "C" void bluetooth_control_scan_clear(void)
+{
+    std::lock_guard<std::mutex> lock(s_scan_mutex);
+    s_scan_model.clear();
 }

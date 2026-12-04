@@ -132,6 +132,17 @@ namespace
             const std::size_t remaining = s_record_bytes - offset;
             const std::size_t chunk = remaining < kChunkBytes ? remaining : kChunkBytes;
             std::memcpy(buffer, s_record_cache + offset, chunk);
+            // Preserve the raw cache; correct opposite microphone polarity only on playback.
+            for (std::size_t index = 0U; index + 3U < chunk; index += 4U)
+            {
+                std::int16_t mic1{}, mic2{};
+                std::memcpy(&mic1, buffer + index, sizeof(mic1));
+                std::memcpy(&mic2, buffer + index + sizeof(mic1), sizeof(mic2));
+                const auto mono = static_cast<std::int16_t>(
+                    (static_cast<std::int32_t>(mic2) - mic1) / 2);
+                std::memcpy(buffer + index, &mono, sizeof(mono));
+                std::memcpy(buffer + index + sizeof(mono), &mono, sizeof(mono));
+            }
             std::size_t written = 0U;
             if (s_board->writeAudio(buffer, chunk, written, 1000U) != ESP_OK ||
                 written == 0U)
