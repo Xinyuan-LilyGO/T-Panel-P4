@@ -37,6 +37,8 @@ list(APPEND EXAMPLE_PRIV_REQUIRES
     fatfs
     esp_audio_codec
     esp_driver_jpeg
+    esp_driver_ppa
+    esp_mm
     ${FACTORY_LVGL_COMPONENT}
     lvgl_page_manager
     peripheral_drivers_lib

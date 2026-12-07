@@ -224,17 +224,20 @@ static inline void page_ui_chamfered_card_draw_cb(lv_event_t *event)
     lv_area_t area{};
     lv_obj_get_coords(object, &area);
     const int32_t left = area.x1, top = area.y1, right = area.x2, bottom = area.y2;
-    // Mask two corners, then draw a single chamfered outline without a bitmap.
+    // Extend the masks past the inclusive object bounds: LVGL's triangle
+    // rasterizer excludes horizontal/vertical edges on the triangle boundary.
+    // Keep the diagonal on the outline while covering the entire rectangle edge,
+    // including when the pressed/checked background becomes bright purple.
     lv_draw_triangle_dsc_t triangle;
     lv_draw_triangle_dsc_init(&triangle);
     triangle.color = lv_color_hex(CYBER_BG);
-    triangle.p[0] = {right - 10, top};
-    triangle.p[1] = {right, top};
-    triangle.p[2] = {right, top + 10};
+    triangle.p[0] = {right - 11, top - 1};
+    triangle.p[1] = {right + 1, top - 1};
+    triangle.p[2] = {right + 1, top + 11};
     lv_draw_triangle(layer, &triangle);
-    triangle.p[0] = {left, bottom - 10};
-    triangle.p[1] = {left, bottom};
-    triangle.p[2] = {left + 10, bottom};
+    triangle.p[0] = {left - 1, bottom - 11};
+    triangle.p[1] = {left - 1, bottom + 1};
+    triangle.p[2] = {left + 11, bottom + 1};
     lv_draw_triangle(layer, &triangle);
     const lv_point_precise_t outline[] = {{left, top}, {right - 10, top},
         {right, top + 10}, {right, bottom}, {left + 10, bottom},
@@ -386,13 +389,15 @@ static inline page_ui_header_t page_ui_header(
 static inline page_ui_header_t page_ui_setup(
     Page *page,
     const char *title,
-    const char *subtitle = NULL)
+    const char *subtitle = NULL,
+    lv_event_cb_t back_callback = page_ui_back_clicked,
+    void *back_user_data = NULL)
 {
     lv_obj_set_style_bg_color(page->root, lv_color_hex(UI_BG), 0);
     lv_obj_set_style_pad_all(page->root, 0, 0);
     lv_obj_set_scrollbar_mode(page->root, LV_SCROLLBAR_MODE_OFF);
     lv_obj_remove_flag(page->root, LV_OBJ_FLAG_SCROLLABLE);
-    return page_ui_header(page, title, subtitle);
+    return page_ui_header(page, title, subtitle, back_callback, back_user_data);
 }
 
 static inline void page_ui_back_gesture(

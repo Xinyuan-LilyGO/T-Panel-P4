@@ -52,6 +52,132 @@ the BSP camera API to recreate them. The LoRa page similarly reuses the device
 initialized at boot and can release it on exit. Peripheral startup logs report
 the board device states and the application connectivity/audio results.
 
+The Camera page keeps the live preview, latest-photo thumbnail, `CAPTURE`, and
+`FLIP 180` controls. Flip defaults to enabled and applies to the live preview and
+the JPEG pixels saved at capture time. Changing it later does not rotate existing
+files; the album displays their stored orientation without applying another flip.
+Tap the latest-photo thumbnail to open a paged 3-by-3 album of direct JPG/JPEG
+files in `/sdcard/camera`, then tap a tile to enlarge it. The enlarged view offers
+`DELETE PHOTO`, followed by a filename confirmation with `CANCEL` and `DELETE`.
+Successful deletion returns to the refreshed album; a failure preserves the file
+and confirmation so deletion can be retried. Empty, unavailable and unreadable
+photo states are explicit. Header back and right swipe both navigate one layer:
+delete confirmation -> enlarged photo -> album -> live camera -> Home.
+
+Live preview acquisition, scaling and 180-degree rotation run in a dedicated
+FreeRTOS task. Three RGB565 buffers separate the UI front, the latest complete
+frame and the producer's writable buffer. A single lock-free atomic mailbox
+exchanges ownership and orientation metadata without copying or waiting. The
+producer can prepare a new frame while a complete one awaits the UI; a newer
+publication replaces only the previous pending frame, never the displayed front.
+No frame queue accumulates, and failed writes leave both the front and any ready
+frame intact. Preview production pauses in the album and photo views. The sensor
+frame-ready semaphore paces successful acquisition, without an additional 40 ms
+worker wait or notifications from the UI consumer. Configuration changes and
+shutdown wake the worker; paused/failed attempts use bounded notification waits.
+The UI's 16 ms timer requests refreshes when a frame is ready. It exchanges the
+front exactly once at refresh start, before draw tasks are built, picking up the
+latest frame even if it arrived after the timer poll. A ready frame at refresh
+completion also requests another refresh. Actual throughput depends on capture,
+sampling, memory traffic and display load. The FPS label counts frames taken at
+refresh start over one-second windows, not sensor frames or physical panel scans;
+it resets on returning to live view and reports zero when no frames arrive.
+Resolution labels update on camera entry rather than on every poll.
+The 640x360 preview size, 1080p sensor mode, JPEG quality and RGB888 display
+framebuffers remain unchanged.
+
+The worker burst-copies each selected 1,920-pixel source row into internal RAM,
+then gathers exact nearest-neighbor RGB565 samples into a 640-pixel output row.
+The 3:1 loop takes four samples per iteration and handles optional row reversal
+without per-pixel divisions or flip branches. Reversing the destination row order
+completes 180-degree rotation; output rows copy sequentially to PSRAM. Source and
+output rows together need 5,120 internal-RAM bytes. If that allocation fails,
+direct gathering needs only the 1,280-byte output row. Other ratios retain exact
+quotient/remainder sampling. The three 64-byte-aligned preview buffers use
+1,382,400 PSRAM bytes (1,350 KiB), 460,800 bytes (450 KiB) more than the two-buffer
+version, plus 3,840 extra internal-RAM bytes for staged source reads. There is no
+full staging image or intermediate RGB888 preview. PPA scaling is not used:
+its 1/16 increments cannot represent 1/3 exactly. The benefit of staged reads
+and scheduling must be measured on hardware; host tests validate pixel accuracy.
+
+A camera-only LVGL draw unit converts the opaque RGB565 preview directly into
+the RGB888 display framebuffer with one blocking PPA operation. It waits for
+other software writers on that layer and writes back destination rows before
+DMA invalidates them, preserving neighboring text and borders. Cache ranges
+are rounded out to 64-byte lines within the framebuffer allocation; M2C never
+uses the unsupported `UNALIGNED` flag, and cache-sync/PPA errors trigger software
+fallback. The CPU fallback matches LVGL's RGB565 color expansion. Unsupported
+effects such as transparency/transforms use LVGL's normal renderer. Hardware
+channel expansion and cache behavior still require ESP32-P4 validation; the
+global experimental PPA renderer remains disabled.
+
+The live image has a camera-only opaque cover-check callback. LVGL 9.5's image
+handler otherwise retains the transparent object background's `NOT_COVER`
+result, causing each preview update to redraw the screen and translucent preview
+panel before overwriting them with the image. For an untransformed, fully opaque,
+unmasked RGB565/RGB888 image at its native size, the callback marks only areas
+inside the image as covered, so LVGL starts drawing at that image. The preview
+decoration and other overlapping objects still render normally. Transparency,
+offsets, masks, transforms and unsupported image formats retain normal cover
+checks. This changes neither the picture nor the camera/display configuration.
+
+The display port submits the base of the borrowed framebuffer once per refresh.
+In DIRECT mode, the driver's cache writeback covers the union of current and
+previous dirty row ranges, including all flush callbacks in the refresh. Previous
+rows matter because LVGL copies them between its two buffers before rendering.
+The first submission, wake/rebound buffers and error recovery flush a full frame.
+TE and VSYNC waits remain enabled as configured.
+
+The worker logs produced/sensor frame counts, acquisition wait, sampling/rotation
+time and the gap between successful iterations (`avg wait/sample/gap`) every two
+seconds. `replaced` counts pending frames superseded by newer complete frames;
+these are display-side replacements, not sensor/acquisition failures. Every 32
+frames taken, `preview handoff ready avg/max` measures publication-to-UI-take
+latency (it excludes physical panel scanout). The draw unit
+reports PPA/software conversion-and-blit counts and average duration every 32
+operations (`preview convert/blit PPA/SW`). The camera page logs average/maximum
+refresh duration plus `avg draw/submit/wait/other`: draw excludes nested submit
+and wait time; submit includes TE wait and driver cache writeback; wait measures
+LVGL's framebuffer-release wait; other includes layout and DIRECT buffer copies.
+The display callback is removed on page destruction. The desktop simulator does
+not model PSRAM, CSI/ISP, PPA DMA, TE or VSYNC waits.
+Photo acquisition and preview share a frame mutex; capture copies and releases
+the sensor frame before encoding or SD I/O. Page exit stops the preview worker
+before releasing its buffers or the camera. Pending captures from a closed page
+cannot acquire a frame from a newly opened session.
+
+The desktop simulator's `factory_standard_camera_gallery` CTest covers paging,
+layered pointer gestures, deletion/cancel/failure/retry, SD-folder changes, decode
+failures, orientation, leaving/reopening during decoding, preview throughput and
+FPS reset/stall/recovery. Run it with
+`ctest --test-dir <simulator-build> -R "^factory_standard_camera_gallery$" --output-on-failure`.
+It temporarily replaces and then restores the simulator's camera fixtures; it
+does not access the physical camera or SD card.
+`factory_standard_camera_preview_buffer` separately exercises the production
+triple-buffer exchange with concurrent host threads, including partial/failed
+frames, sampling while a complete frame remains ready, latest-frame replacement,
+orientation/timestamp metadata, slow consumption and stop/reopen ownership.
+`factory_standard_camera_rgb565` compares the production scaling/rotation helper
+pixel-for-pixel with the original two-pass algorithm, including 1080p-to-640x360,
+both orientations, noninteger ratios, enlargement and buffer boundaries. It also
+checks staged and direct oriented row sampling, including unrolled-loop tails,
+CPU RGB888 output, all 65,536 RGB565 colors
+against LVGL's rounding, odd row sizes, insufficient/invalid buffers, and bounded
+cache-line rounding for partial framebuffer rows. It also models alternating
+DIRECT buffers to verify that partial writeback retains both current updates and
+previous synchronization writes. The gallery test additionally
+uses a real RGB888 LVGL display to check camera draw-unit dispatch, clipping,
+overlapping software draws, disable/reopen and software fallback for RGB888 and
+RGB565 sources. RGB565 fallback pixels are compared with the normal LVGL renderer. It does not
+exercise the ESP32-P4's PPA hardware or its cache behavior.
+The test also reproduces the redundant background tasks, verifies opaque preview
+updates remove them without changing framebuffer pixels or overlapping objects,
+and checks that transparency, rotation and offsets restore normal background
+drawing with the same output as LVGL's unmodified renderer.
+JPEG decode failures also log the file size, decoder offset, I/O error and final
+two bytes (a complete JPEG normally ends with `ffd9`) for hardware diagnosis;
+this diagnostic does not repair or rewrite existing photos.
+
 The Settings page's `POWER MONITOR` opens a battery dashboard: a charge arc,
 percentage and charge/discharge state lead the view, followed by the input-to-device
 power path, battery voltage, signed current and power. Battery levels at or below

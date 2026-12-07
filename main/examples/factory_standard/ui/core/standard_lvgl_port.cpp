@@ -1,6 +1,7 @@
 #include "standard_lvgl_port.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -12,6 +13,7 @@
 #include <driver/gpio.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
+#include <freertos/task.h>
 #include <lvgl.h>
 
 #include <bsp/api/board.hpp>
@@ -20,6 +22,7 @@
 #include "lvgl_init.hpp"
 #include "status_bar.h"
 #include "ui.h"
+#include "display_dirty_rows.hpp"
 
 namespace factory::ui
 {
@@ -27,24 +30,162 @@ namespace factory::ui
     {
         constexpr char kTag[] = "factory_standard_lvgl";
         constexpr std::uint32_t kTouchTimeoutMs = 5;
+        constexpr std::uint32_t kTouchPollPeriodMs = 5;
+        constexpr std::uint32_t kTouchTaskStackSize = 4096;
+        constexpr UBaseType_t kTouchTaskPriority = 4;
+        constexpr std::uint32_t kTouchPressedBit = 1U;
+        constexpr unsigned kTouchXShift = 1U;
+        constexpr unsigned kTouchYShift = 11U;
+        constexpr std::uint32_t kTouchCoordinateMask = 0x3ffU;
 
         struct StandardLvglContext
         {
             bsp::t_panel_p4_standard::Board *board{};
             bsp::TouchController *touch{};
             bsp::TouchData touch_report{};
+            std::atomic<std::uint32_t> touch_state{};
+            std::atomic<bool> touch_sampling_enabled{};
+            TaskHandle_t touch_task{};
+            SemaphoreHandle_t touch_stopped{};
             SemaphoreHandle_t refresh_semaphore{};
             SemaphoreHandle_t te_semaphore{};
             bool te_enabled{};
             bool refresh_pending{};
             bool display_powered_down{};
+            DisplayDirtyRows dirty_rows;
         };
 
         StandardLvglContext context;
 
+        std::uint32_t encodeTouchState(const bsp::TouchData &report)
+        {
+            if (report.finger_count == 0U)
+                return 0U;
+
+            const auto &point = report.points[0];
+            const auto x = std::min<std::uint16_t>(
+                point.x,
+                static_cast<std::uint16_t>(
+                    bsp::t_panel_p4_standard::Board::displayWidth - 1));
+            const auto y = std::min<std::uint16_t>(
+                point.y,
+                static_cast<std::uint16_t>(
+                    bsp::t_panel_p4_standard::Board::displayHeight - 1));
+            return kTouchPressedBit |
+                   ((static_cast<std::uint32_t>(x) & kTouchCoordinateMask)
+                    << kTouchXShift) |
+                   ((static_cast<std::uint32_t>(y) & kTouchCoordinateMask)
+                    << kTouchYShift);
+        }
+
+        void publishTouchState(StandardLvglContext &port)
+        {
+            port.touch_state.store(
+                encodeTouchState(port.touch_report),
+                std::memory_order_release);
+        }
+
+        void touchSamplingTask(void *argument)
+        {
+            auto *port = static_cast<StandardLvglContext *>(argument);
+            if (port == nullptr)
+            {
+                vTaskDelete(nullptr);
+                return;
+            }
+
+            while (true)
+            {
+                if (!port->touch_sampling_enabled.load(
+                        std::memory_order_acquire))
+                {
+                    // A power-down caller waits on this semaphore before the
+                    // BSP destroys the I2C touch object. The task can only
+                    // reach this point after readTouchData has returned.
+                    (void)xSemaphoreGive(port->touch_stopped);
+                    (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+                    continue;
+                }
+
+                auto *touch = port->board != nullptr
+                                  ? port->board->touchController()
+                                  : nullptr;
+                port->touch = touch;
+                if (touch == nullptr)
+                {
+                    port->touch_report = {};
+                    publishTouchState(*port);
+                }
+                else
+                {
+                    const pdl::Status status = touch->readTouchData(
+                        port->touch_report,
+                        kTouchTimeoutMs);
+                    if (pdl::isError(status) && status != pdl::Status::busy)
+                    {
+                        static TickType_t last_error_log{};
+                        const TickType_t now = xTaskGetTickCount();
+                        if (now - last_error_log >= pdMS_TO_TICKS(1000))
+                        {
+                            ESP_LOGW(kTag, "Touch read failed: status=%d",
+                                     static_cast<int>(status));
+                            last_error_log = now;
+                        }
+                        port->touch_report = {};
+                        publishTouchState(*port);
+                    }
+                    else if (status != pdl::Status::busy)
+                    {
+                        // busy means no new report; retain the most recent
+                        // successful state so a missed IRQ does not create a
+                        // synthetic release during a drag.
+                        publishTouchState(*port);
+                    }
+                }
+
+                if (port->touch_sampling_enabled.load(
+                        std::memory_order_acquire))
+                {
+                    vTaskDelay(pdMS_TO_TICKS(kTouchPollPeriodMs));
+                }
+            }
+        }
+
+        void stopTouchSampling()
+        {
+            if (context.touch_task == nullptr)
+                return;
+
+            const bool was_enabled = context.touch_sampling_enabled.exchange(
+                false,
+                std::memory_order_acq_rel);
+            if (!was_enabled)
+                return;
+
+            // Wake a task that is between samples or waiting for its poll
+            // period. If it is inside I2C, it will acknowledge immediately
+            // after readTouchData returns.
+            (void)xTaskNotifyGive(context.touch_task);
+            (void)xSemaphoreTake(context.touch_stopped, portMAX_DELAY);
+            context.touch_state.store(0U, std::memory_order_release);
+        }
+
+        void resumeTouchSampling()
+        {
+            if (context.touch_task == nullptr)
+                return;
+
+            context.touch_report = {};
+            context.touch_state.store(0U, std::memory_order_release);
+            context.touch_sampling_enabled.store(
+                true,
+                std::memory_order_release);
+            (void)xTaskNotifyGive(context.touch_task);
+        }
+
         void flushDisplay(
             lv_display_t *display,
-            const lv_area_t *,
+            const lv_area_t *area,
             std::uint8_t *pixel_map)
         {
             auto *port = static_cast<StandardLvglContext *>(
@@ -63,8 +204,12 @@ namespace factory::ui
                 return;
             }
 
-            // FULL mode supplies a complete screen-sized framebuffer. Submit
-            // it once after LVGL has rendered the frame.
+            constexpr int height = bsp::t_panel_p4_standard::Board::displayHeight;
+            const bool direct = lv_display_get_render_mode(display) == LV_DISPLAY_RENDER_MODE_DIRECT;
+            if (direct && area) port->dirty_rows.add(area->y1, area->y2, height);
+            else port->dirty_rows.add(0, height - 1, height);
+            // DIRECT/FULL modes provide the base of the borrowed framebuffer.
+            // Accumulate all invalid areas and switch buffers once per frame.
             if (!lv_display_flush_is_last(display))
             {
                 lv_display_flush_ready(display);
@@ -82,16 +227,18 @@ namespace factory::ui
                     pdMS_TO_TICKS(20));
             }
 #endif
+            const auto rows = port->dirty_rows.submit(height);
             const esp_err_t error = esp_lcd_panel_draw_bitmap(
                 port->board->displayPanel(),
                 0,
-                0,
+                rows.first,
                 bsp::t_panel_p4_standard::Board::displayWidth,
-                bsp::t_panel_p4_standard::Board::displayHeight,
+                rows.last + 1,
                 pixel_map);
             if (error != ESP_OK)
             {
                 ESP_LOGE(kTag, "Display flush failed: %s", esp_err_to_name(error));
+                port->dirty_rows.reset();
                 lv_display_flush_ready(display);
             }
             else
@@ -144,52 +291,46 @@ namespace factory::ui
         {
             auto *port = static_cast<StandardLvglContext *>(
                 lv_indev_get_user_data(input_device));
-            // The BSP reconstructs the optional Jadard object after light
-            // sleep. Refresh this pointer on every read so LVGL can never
-            // retain a pointer to the pre-sleep object storage.
-            auto *touch = (port != nullptr && port->board != nullptr)
-                              ? port->board->touchController()
-                              : nullptr;
-            if (port == nullptr || touch == nullptr)
+            if (port == nullptr)
             {
                 input_data->state = LV_INDEV_STATE_RELEASED;
                 return;
             }
 
-            auto &report = port->touch_report;
-            const pdl::Status status =
-                touch->readTouchData(report, kTouchTimeoutMs);
-            // busy means no new report; keep the last successful input state.
-            if (pdl::isError(status) && status != pdl::Status::busy)
+            if (port->touch_task == nullptr)
             {
-                static TickType_t last_error_log{};
-                const TickType_t now = xTaskGetTickCount();
-                if (now - last_error_log >= pdMS_TO_TICKS(1000))
+                // Keep a synchronous fallback if the sampler could not be
+                // created. This path is only used during low-memory startup;
+                // normal input reads never perform I2C in the LVGL task.
+                auto *touch = port->board != nullptr
+                                  ? port->board->touchController()
+                                  : nullptr;
+                if (touch == nullptr)
                 {
-                    ESP_LOGW(kTag, "Touch read failed: status=%d",
-                             static_cast<int>(status));
-                    last_error_log = now;
+                    input_data->state = LV_INDEV_STATE_RELEASED;
+                    return;
                 }
-                report = {};
-                input_data->state = LV_INDEV_STATE_RELEASED;
-                return;
+                const pdl::Status status = touch->readTouchData(
+                    port->touch_report,
+                    kTouchTimeoutMs);
+                if (pdl::isError(status) && status != pdl::Status::busy)
+                    port->touch_report = {};
+                const auto state = encodeTouchState(port->touch_report);
+                port->touch_state.store(state, std::memory_order_release);
             }
 
-            if (report.finger_count == 0U)
+            const std::uint32_t state = port->touch_state.load(
+                std::memory_order_acquire);
+            if ((state & kTouchPressedBit) == 0U)
             {
                 input_data->state = LV_INDEV_STATE_RELEASED;
                 return;
             }
 
-            const auto &point = report.points[0];
-            input_data->point.x = std::min<std::uint16_t>(
-                point.x,
-                static_cast<std::uint16_t>(
-                    bsp::t_panel_p4_standard::Board::displayWidth - 1));
-            input_data->point.y = std::min<std::uint16_t>(
-                point.y,
-                static_cast<std::uint16_t>(
-                    bsp::t_panel_p4_standard::Board::displayHeight - 1));
+            input_data->point.x = static_cast<std::int32_t>(
+                (state >> kTouchXShift) & kTouchCoordinateMask);
+            input_data->point.y = static_cast<std::int32_t>(
+                (state >> kTouchYShift) & kTouchCoordinateMask);
             input_data->state = LV_INDEV_STATE_PRESSED;
         }
     }
@@ -202,9 +343,10 @@ namespace factory::ui
         status_bar_set_monitor_paused(true);
         lv_lock();
         // The touch controller is destroyed immediately after this function
-        // returns. Stop LVGL's input timer while holding the LVGL lock so no
-        // readTouch callback can race with I2C device removal.
+        // returns. Stop LVGL's input timer while holding the LVGL lock, then
+        // wait for the sampler to leave I2C before device removal.
         pauseLvglInputState();
+        stopTouchSampling();
         context.touch_report = {};
         context.touch = nullptr;
         if (stop_display)
@@ -272,6 +414,7 @@ namespace factory::ui
                 secondary_buffer,
                 frame_buffer_size,
                 LV_DISPLAY_RENDER_MODE_DIRECT);
+            context.dirty_rows.reset();
             ESP_LOGI(kTag, "LVGL resume: buffers rebound");
             // deinitializeDisplay() deleted the old DPI panel, so its
             // refresh callback was deleted with it. Re-register the callback
@@ -298,6 +441,7 @@ namespace factory::ui
             resetLvglInputState();
             ESP_LOGI(kTag, "LVGL resume: input state reset");
             context.display_powered_down = false;
+            resumeTouchSampling();
             lv_timer_resume(lv_display_get_refr_timer(display));
             lv_timer_enable(true);
             ESP_LOGI(kTag, "LVGL resume: display refresh timer resumed");
@@ -340,6 +484,17 @@ namespace factory::ui
 
         context.board = &board;
         context.touch = touch;
+        context.touch_report = {};
+        context.touch_state.store(0U, std::memory_order_relaxed);
+        context.touch_sampling_enabled.store(
+            false,
+            std::memory_order_relaxed);
+        context.touch_stopped = xSemaphoreCreateBinary();
+        ESP_RETURN_ON_FALSE(
+            context.touch_stopped != nullptr,
+            ESP_ERR_NO_MEM,
+            kTag,
+            "Create touch sampler semaphore failed");
         context.display_powered_down = false;
         context.refresh_semaphore = xSemaphoreCreateBinary();
         ESP_RETURN_ON_FALSE(
@@ -425,6 +580,38 @@ namespace factory::ui
         port.pointer_input.read_callback = readTouch;
         port.pointer_input.user_data = &context;
         port.create_handler_task = false;
-        return initializeLvgl(port);
+        const esp_err_t lvgl_error = initializeLvgl(port);
+        if (lvgl_error != ESP_OK)
+            return lvgl_error;
+
+        context.touch_sampling_enabled.store(
+            true,
+            std::memory_order_release);
+        const BaseType_t touch_task_created = xTaskCreate(
+            touchSamplingTask,
+            "factory_touch",
+            kTouchTaskStackSize,
+            &context,
+            kTouchTaskPriority,
+            &context.touch_task);
+        if (touch_task_created != pdPASS)
+        {
+            context.touch_sampling_enabled.store(
+                false,
+                std::memory_order_release);
+            context.touch_task = nullptr;
+            ESP_LOGW(
+                kTag,
+                "Touch sampler task creation failed; using synchronous fallback");
+        }
+        else
+        {
+            ESP_LOGI(
+                kTag,
+                "Touch sampler started: period=%lums priority=%u",
+                static_cast<unsigned long>(kTouchPollPeriodMs),
+                static_cast<unsigned>(kTouchTaskPriority));
+        }
+        return ESP_OK;
     }
 }

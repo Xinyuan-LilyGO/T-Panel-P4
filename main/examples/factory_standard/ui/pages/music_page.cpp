@@ -60,6 +60,10 @@
 #define MUSIC_LIST_WIDTH (MUSIC_SCREEN_WIDTH - MUSIC_SIDE_MARGIN - MUSIC_LIST_X)
 #define MUSIC_LIST_HEIGHT (720 - PAGE_UI_BOTTOM_MARGIN - MUSIC_LIST_Y)
 #define MUSIC_LIST_ANIM_DURATION_MS 320
+#define MUSIC_PLAYLIST_LIST_INSET 12
+#define MUSIC_PLAYLIST_ROW_HEIGHT 64
+#define MUSIC_PLAYLIST_ROW_GAP 8
+#define MUSIC_PLAYLIST_ROW_STEP (MUSIC_PLAYLIST_ROW_HEIGHT + MUSIC_PLAYLIST_ROW_GAP)
 
 typedef enum
 {
@@ -115,6 +119,7 @@ typedef struct
     music_audio_state_t cassette_state;
     bool cassette_state_valid;
     lv_obj_t *playlist;
+    lv_obj_t *playlist_count;
     lv_obj_t *playlist_list;
     lv_obj_t *playlist_spacer;
     lv_obj_t *playlist_rows[MUSIC_PLAYLIST_ROW_CACHE];
@@ -1435,7 +1440,7 @@ static void music_playlist_item_cb(lv_event_t *event)
 {
     const size_t slot = (size_t)(uintptr_t)lv_event_get_user_data(event);
     const lv_coord_t scroll_y = lv_obj_get_scroll_y(s_music_ui.playlist_list);
-    const size_t first = scroll_y > 0 ? (size_t)scroll_y / 74U : 0U;
+    const size_t first = scroll_y > 0 ? (size_t)scroll_y / MUSIC_PLAYLIST_ROW_STEP : 0U;
     const size_t index = first + slot;
     if (index >= s_music_ui.track_count)
         return;
@@ -1487,31 +1492,31 @@ static void music_playlist_create(lv_obj_t *parent)
     s_music_ui.playlist = lv_obj_create(parent);
     lv_obj_set_size(s_music_ui.playlist, MUSIC_LIST_WIDTH, MUSIC_LIST_HEIGHT);
     lv_obj_set_pos(s_music_ui.playlist, MUSIC_LIST_X, MUSIC_LIST_Y);
-    page_ui_apply_panel_style(s_music_ui.playlist, CYBER_PURPEL);
-    lv_obj_set_style_border_color(s_music_ui.playlist, lv_color_hex(CYBER_MAGENTA), 0);
-    lv_obj_set_style_border_width(s_music_ui.playlist, 0, 0);
-    lv_obj_set_style_pad_all(s_music_ui.playlist, 22, 0);
+    page_ui_apply_card_style(s_music_ui.playlist, CYBER_YELLOW_GREEN);
+    lv_obj_set_style_pad_all(s_music_ui.playlist, 18, 0);
     lv_obj_set_scrollbar_mode(s_music_ui.playlist, LV_SCROLLBAR_MODE_OFF);
     lv_obj_add_flag(s_music_ui.playlist, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
     lv_obj_remove_flag(s_music_ui.playlist, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(s_music_ui.playlist, LV_OBJ_FLAG_HIDDEN);
 
     lv_obj_t *heading = page_ui_label(
-        s_music_ui.playlist, "PlayList", &lv_font_ShareTechMono1_24, CYBER_MAGENTA);
+        s_music_ui.playlist, "PLAY QUEUE", &lv_font_ShareTechMono1_24, CYBER_YELLOW_GREEN);
     lv_obj_set_pos(heading, 0, 0);
+    s_music_ui.playlist_count = page_ui_label(
+        s_music_ui.playlist, "TRACKS // 00", &lv_font_ShareTechMono1_16, CYBER_MUTED);
+    lv_obj_set_pos(s_music_ui.playlist_count, 2, 31);
     lv_obj_t *close = music_button(
         s_music_ui.playlist, LV_SYMBOL_CLOSE, 44, 40,
         music_playlist_close_cb, NULL);
-    lv_obj_align(close, LV_ALIGN_TOP_RIGHT, 0, -4);
+    lv_obj_align(close, LV_ALIGN_TOP_RIGHT, 0, -2);
     lv_obj_set_style_radius(close, 0, 0);
-    lv_obj_set_style_text_color(lv_obj_get_child(close, 0), lv_color_hex(CYBER_MAGENTA), 0);
-    page_ui_add_top_left_bottom_right_brackets(close, 44, 40, CYBER_YELLOW_GREEN, 0);
+    page_ui_apply_card_style(close, CYBER_YELLOW_GREEN);
+    lv_obj_set_style_text_color(lv_obj_get_child(close, 0), lv_color_hex(CYBER_TEXT), 0);
 
     s_music_ui.playlist_list = lv_obj_create(s_music_ui.playlist);
-    lv_obj_set_size(s_music_ui.playlist_list, MUSIC_LIST_WIDTH - 44, MUSIC_LIST_HEIGHT - 92);
-    lv_obj_set_pos(s_music_ui.playlist_list, 0, 62);
-    lv_obj_set_style_bg_opa(s_music_ui.playlist_list, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_border_width(s_music_ui.playlist_list, 0, 0);
+    lv_obj_set_size(s_music_ui.playlist_list, MUSIC_LIST_WIDTH - 36, MUSIC_LIST_HEIGHT - 92);
+    lv_obj_set_pos(s_music_ui.playlist_list, 0, 66);
+    page_ui_apply_card_style(s_music_ui.playlist_list);
     lv_obj_set_style_pad_all(s_music_ui.playlist_list, 0, 0);
     lv_obj_set_scrollbar_mode(s_music_ui.playlist_list, LV_SCROLLBAR_MODE_OFF);
     lv_obj_set_scroll_dir(s_music_ui.playlist_list, LV_DIR_VER);
@@ -1527,13 +1532,12 @@ static void music_playlist_create(lv_obj_t *parent)
     for (size_t slot = 0U; slot < MUSIC_PLAYLIST_ROW_CACHE; ++slot)
     {
         lv_obj_t *item = lv_obj_create(s_music_ui.playlist_list);
-        lv_obj_set_size(item, MUSIC_LIST_WIDTH - 44, 68);
-        lv_obj_set_pos(item, 0, (lv_coord_t)(slot * 74U));
-        lv_obj_set_style_bg_color(item, lv_color_hex(CYBER_GREEN), LV_STATE_PRESSED);
-        lv_obj_set_style_bg_opa(item, LV_OPA_TRANSP, 0);
-        lv_obj_set_style_bg_opa(item, LV_OPA_TRANSP, LV_STATE_PRESSED);
-        lv_obj_set_style_border_width(item, 1, 0);
-        lv_obj_set_style_radius(item, 8, 0);
+        lv_obj_set_size(item, MUSIC_LIST_WIDTH - 60, MUSIC_PLAYLIST_ROW_HEIGHT);
+        lv_obj_set_pos(item, MUSIC_PLAYLIST_LIST_INSET,
+                       MUSIC_PLAYLIST_LIST_INSET + (lv_coord_t)(slot * MUSIC_PLAYLIST_ROW_STEP));
+        page_ui_apply_card_style(item);
+        lv_obj_set_style_bg_color(item, lv_color_hex(CYBER_CYAN), LV_STATE_PRESSED);
+        lv_obj_set_style_bg_opa(item, LV_OPA_20, LV_STATE_PRESSED);
         lv_obj_set_style_pad_all(item, 0, 0);
         lv_obj_set_scrollbar_mode(item, LV_SCROLLBAR_MODE_OFF);
         lv_obj_remove_flag(item, LV_OBJ_FLAG_SCROLLABLE);
@@ -1543,29 +1547,29 @@ static void music_playlist_create(lv_obj_t *parent)
                             (void *)(uintptr_t)slot);
 
         lv_obj_t *number = lv_obj_create(item);
-        lv_obj_set_size(number,4, 48);
+        lv_obj_set_size(number, 4, 42);
         lv_obj_set_style_bg_opa(number, LV_OPA_100, 0);
         lv_obj_set_style_radius(number, 0, 0);
-        lv_obj_set_style_bg_color(number, lv_color_hex(CYBER_MAGENTA), 0);
-        lv_obj_align(number, LV_ALIGN_LEFT_MID, 12, 0);
+        lv_obj_set_style_bg_color(number, lv_color_hex(CYBER_GREEN), 0);
+        lv_obj_align(number, LV_ALIGN_LEFT_MID, 14, 0);
         lv_obj_set_style_border_width(number, 0, 0);
         lv_obj_set_style_pad_all(number, 0, 0);
 
         lv_obj_t *title = page_ui_label(
-            item, "", &lv_font_source_han_sans_sc_16_cjk, CYBER_GREEN);
-        lv_obj_set_width(title, MUSIC_LIST_WIDTH - 174);
+            item, "", &lv_font_source_han_sans_sc_16_cjk, CYBER_TEXT);
+        lv_obj_set_width(title, MUSIC_LIST_WIDTH - 150);
         lv_label_set_long_mode(title, LV_LABEL_LONG_MODE_DOTS);
-        lv_obj_set_pos(title, 44, 8);
+        lv_obj_set_pos(title, 32, 8);
         lv_obj_t *artist = page_ui_label(
-            item, "", &lv_font_source_han_sans_sc_16_cjk, CYBER_GREEN);
-        lv_obj_set_width(artist, MUSIC_LIST_WIDTH - 174);
+            item, "", &lv_font_source_han_sans_sc_16_cjk, CYBER_MUTED);
+        lv_obj_set_width(artist, MUSIC_LIST_WIDTH - 150);
         lv_label_set_long_mode(artist, LV_LABEL_LONG_MODE_DOTS);
-        lv_obj_set_pos(artist, 44, 38);
+        lv_obj_set_pos(artist, 32, 35);
         lv_obj_t *duration = page_ui_label(
-            item, "--:--", &lv_font_ShareTechMono1_16, CYBER_GREEN);
+            item, "--:--", &lv_font_ShareTechMono1_16, CYBER_MUTED);
         lv_obj_set_width(duration, 58);
         lv_obj_set_style_text_align(duration, LV_TEXT_ALIGN_RIGHT, 0);
-        lv_obj_align(duration, LV_ALIGN_RIGHT_MID, -12, 0);
+        lv_obj_align(duration, LV_ALIGN_RIGHT_MID, -14, 0);
         s_music_ui.playlist_rows[slot] = item;
     }
     music_playlist_refresh();
@@ -1584,25 +1588,35 @@ static void music_playlist_update_item(size_t slot, size_t index)
         return;
     }
     lv_obj_clear_flag(item, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_set_y(item, (lv_coord_t)(index * 74U));
+    lv_obj_set_y(item, MUSIC_PLAYLIST_LIST_INSET +
+                         (lv_coord_t)(index * MUSIC_PLAYLIST_ROW_STEP));
     if (lv_obj_get_child_count(item) < 4U)
         return;
-    lv_obj_set_style_bg_color(item, lv_color_hex(CYBER_GREEN), 0);
-    lv_obj_set_style_border_color(item, lv_color_hex(CYBER_MAGENTA), 0);
+    const bool active = index == s_music_ui.current_index;
+    page_ui_apply_card_style(item, active ? CYBER_YELLOW_GREEN : 0U);
+    lv_obj_set_style_bg_color(item, lv_color_hex(CYBER_CYAN), LV_STATE_PRESSED);
+    lv_obj_set_style_bg_opa(item, LV_OPA_20, LV_STATE_PRESSED);
     lv_obj_t *number = lv_obj_get_child(item, 0);
     if (number != NULL)
     {
         lv_obj_set_style_bg_opa(number, LV_OPA_COVER, 0);
-        lv_obj_set_style_bg_color(number, lv_color_hex(CYBER_MAGENTA), 0);
+        lv_obj_set_style_bg_color(number,
+                                  lv_color_hex(active ? CYBER_YELLOW_GREEN : CYBER_GREEN), 0);
     }
+    lv_obj_t *title = lv_obj_get_child(item, 1);
+    lv_obj_t *artist = lv_obj_get_child(item, 2);
+    lv_obj_t *duration = lv_obj_get_child(item, 3);
+    lv_obj_set_style_text_color(title, lv_color_hex(active ? CYBER_YELLOW_GREEN : CYBER_TEXT), 0);
+    lv_obj_set_style_text_color(artist, lv_color_hex(active ? CYBER_CYAN : CYBER_MUTED), 0);
+    lv_obj_set_style_text_color(duration, lv_color_hex(active ? CYBER_YELLOW_GREEN : CYBER_MUTED), 0);
     music_ensure_track_duration(index);
-    music_label_set_if_changed(lv_obj_get_child(item, 1), s_music_ui.tracks[index].title);
-    music_label_set_if_changed(lv_obj_get_child(item, 2), s_music_ui.tracks[index].artist);
+    music_label_set_if_changed(title, s_music_ui.tracks[index].title);
+    music_label_set_if_changed(artist, s_music_ui.tracks[index].artist);
     char duration_text[12] = "--:--";
     if (s_music_ui.tracks[index].duration_ms > 0U)
         music_format_time(s_music_ui.tracks[index].duration_ms,
                           duration_text, sizeof(duration_text));
-    music_label_set_if_changed(lv_obj_get_child(item, 3), duration_text);
+    music_label_set_if_changed(duration, duration_text);
 }
 
 static void music_playlist_refresh(void)
@@ -1610,7 +1624,7 @@ static void music_playlist_refresh(void)
     if (s_music_ui.playlist_list == NULL)
         return;
     const lv_coord_t scroll_y = lv_obj_get_scroll_y(s_music_ui.playlist_list);
-    const size_t first = scroll_y > 0 ? (size_t)scroll_y / 74U : 0U;
+    const size_t first = scroll_y > 0 ? (size_t)scroll_y / MUSIC_PLAYLIST_ROW_STEP : 0U;
     for (size_t slot = 0U; slot < MUSIC_PLAYLIST_ROW_CACHE; ++slot)
         music_playlist_update_item(slot, first + slot);
     const size_t content_rows = s_music_ui.track_count > MUSIC_PLAYLIST_ROW_CACHE
@@ -1618,7 +1632,15 @@ static void music_playlist_refresh(void)
                                     : MUSIC_PLAYLIST_ROW_CACHE;
     if (s_music_ui.playlist_spacer != NULL)
         lv_obj_set_height(s_music_ui.playlist_spacer,
-                          (lv_coord_t)(content_rows * 74U));
+                          MUSIC_PLAYLIST_LIST_INSET * 2 +
+                              (lv_coord_t)(content_rows * MUSIC_PLAYLIST_ROW_STEP));
+    if (s_music_ui.playlist_count != NULL)
+    {
+        char count_text[24];
+        snprintf(count_text, sizeof(count_text), "TRACKS // %02u",
+                 static_cast<unsigned>(s_music_ui.track_count));
+        music_label_set_if_changed(s_music_ui.playlist_count, count_text);
+    }
 }
 
 static void music_page_destroy(Page *page)
