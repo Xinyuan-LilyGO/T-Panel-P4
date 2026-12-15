@@ -24,10 +24,15 @@ SDMMC clock when MSC initializes the card. A preinitialized raw card keeps its
 existing clock; a locally mounted filesystem prevents MSC startup. Ordinary
 `initializeSdCard()` still defaults to 20 MHz.
 
-Configuration and diagnostics are now maintained in the BSP, rather than this
-example. See [BSP USB MSC optimization and test procedure](../../../components/bsp/t_panel_p4/README.md#usb-msc-与-sd-卡写入优化)
-for the alignment root cause, 0.4 → 3 → 6 → 9 MB/s measurements, lifecycle,
-memory cost, and test limitations.
+See [BSP SD card and USB MSC](../../../components/bsp/t_panel_p4/README.md#sd-card-and-usb-msc)
+for switching card ownership and enabling diagnostics.
+
+In a short Standard board test with ESP-IDF 5.5.3 and the same SD card, host
+writes reached about 0.4 MB/s with unaligned buffers at 8 KiB and 20 MHz.
+Aligned DMA staging raised this to 3 MB/s. Increasing the FIFO to 32 KiB gave
+6 MB/s, then increasing the clock to 40 MHz gave 9 MB/s. These historical
+measurements predate the BSP migration. They did not include a post-remount
+hash check or long-term testing. Repeat the comparison on your own card and board.
 
 In `menuconfig`:
 

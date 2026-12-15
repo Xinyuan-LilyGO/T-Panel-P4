@@ -8,6 +8,5 @@ list(APPEND EXAMPLE_PRIV_REQUIRES
     freertos
     heap
     lvgl
-    peripheral_drivers_lib
     t_panel_p4
 )
