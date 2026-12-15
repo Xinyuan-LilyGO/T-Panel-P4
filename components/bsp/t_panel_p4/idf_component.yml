@@ -37,7 +37,7 @@ dependencies:
       - if: '${T_PANEL_P4_BSP_PROFILE} in [standard, round]'
   peripheral_drivers_lib:
     git: https://github.com/AQiang77/Peripheral_dirvers_lib.git
-    version: "1.0.0"
+    version: "1.0.2"
     require: public
   espressif/esp_hosted:
     version: "2.12.13"

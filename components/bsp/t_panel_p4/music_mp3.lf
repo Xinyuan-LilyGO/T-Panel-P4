@@ -1,0 +1,13 @@
+# Keep the repeated stereo synthesis loops off the flash bus. Leave the
+# bitstream parser and lookup tables in flash to limit internal RAM use.
+[mapping:round_mp3_synthesis]
+archive: libesp_audio_codec.a
+entries:
+    pvmp3_imdct_synth (noflash)
+    pvmp3_mdct_18 (noflash)
+    pvmp3_mdct_6 (noflash)
+    pvmp3_dct_9 (noflash)
+    pvmp3_dct_6 (noflash)
+    pvmp3_dct_16 (noflash)
+    pvmp3_poly_phase_synthesis (noflash)
+    pvmp3_polyphase_filter_window (noflash)

@@ -10,6 +10,7 @@
         [[nodiscard]] esp_err_t initializeLora(const LoraConfig &config);
         [[nodiscard]] esp_err_t deinitializeLora();
         [[nodiscard]] bool isLoraInitialized() const noexcept;
+        [[nodiscard]] esp_err_t loraStartReceive(void (*on_packet)());
         [[nodiscard]] esp_err_t loraStandby();
         [[nodiscard]] esp_err_t loraSleep();
         [[nodiscard]] std::int16_t loraLastError() const noexcept;

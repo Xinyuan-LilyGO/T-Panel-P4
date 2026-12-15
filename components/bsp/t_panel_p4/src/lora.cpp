@@ -234,6 +234,41 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
         return lora_initialized_ && lora_radio_ != nullptr;
     }
 
+    esp_err_t Board::loraStartReceive(void (*on_packet)())
+    {
+        if (!isLoraInitialized())
+            return ESP_ERR_INVALID_STATE;
+        if (on_packet == nullptr)
+            return ESP_ERR_INVALID_ARG;
+
+        lora_last_error_ = RADIOLIB_ERR_NONE;
+        lora_radio_->setPacketReceivedAction(on_packet);
+        const auto *hal = static_cast<const detail::RadioLibEspIdfHal *>(lora_hal_.get());
+        if (!hal->interruptAttached())
+            return hal->lastError() != ESP_OK ? hal->lastError() : ESP_ERR_INVALID_STATE;
+
+        constexpr unsigned kMaxAttempts = 3;
+        for (unsigned attempt = 1; attempt <= kMaxAttempts; ++attempt)
+        {
+            if (attempt > 1)
+            {
+                ESP_LOGW(kTag, "RX retry %u/%u after RadioLib error %d",
+                         attempt - 1, kMaxAttempts - 1, static_cast<int>(lora_last_error_));
+                lora_last_error_ = lora_radio_->standby();
+                if (lora_last_error_ != RADIOLIB_ERR_NONE)
+                    continue;
+                delayMilliseconds(10);
+            }
+            lora_last_error_ = lora_radio_->startReceive();
+            if (lora_last_error_ == RADIOLIB_ERR_NONE)
+                return ESP_OK;
+        }
+
+        lora_radio_->clearPacketReceivedAction();
+        (void)lora_radio_->standby();
+        return toEspError(lora_last_error_);
+    }
+
     esp_err_t Board::loraStandby()
     {
         if (!isLoraInitialized())

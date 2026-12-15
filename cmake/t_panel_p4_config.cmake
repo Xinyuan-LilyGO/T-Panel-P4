@@ -4,113 +4,73 @@
 # project.cmake. Keep all paths absolute: ESP-IDF evaluates generated
 # component CMake files from a separate CMake process.
 
-set(T_PANEL_P4_PROJECT_DIR "${CMAKE_CURRENT_LIST_DIR}/..")
-
-# T_PANEL_P4_BOARD is kept as a compatibility alias for existing build
-# scripts. New build scripts should use T_PANEL_P4_HARDWARE_VERSION.
-if(DEFINED T_PANEL_P4_BOARD AND DEFINED T_PANEL_P4_HARDWARE_VERSION AND
-   NOT T_PANEL_P4_BOARD STREQUAL T_PANEL_P4_HARDWARE_VERSION)
-    message(FATAL_ERROR
-        "T_PANEL_P4_BOARD and T_PANEL_P4_HARDWARE_VERSION select different "
-        "hardware versions")
+if(CMAKE_SCRIPT_MODE_FILE STREQUAL CMAKE_CURRENT_LIST_FILE)
+    cmake_minimum_required(VERSION 3.16)
 endif()
-if(NOT DEFINED T_PANEL_P4_HARDWARE_VERSION)
-    if(DEFINED T_PANEL_P4_BOARD)
-        set(_default_hardware_version "${T_PANEL_P4_BOARD}")
-    else()
-        set(_default_hardware_version "standard")
+get_filename_component(T_PANEL_P4_PROJECT_DIR "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
+
+set(T_PANEL_P4_BSP_DIR "${T_PANEL_P4_PROJECT_DIR}/components/bsp/t_panel_p4")
+
+# Consume the legacy argument once. Only the canonical selection is cached.
+if(DEFINED T_PANEL_P4_HARDWARE_VERSION)
+    string(TOLOWER "${T_PANEL_P4_HARDWARE_VERSION}" T_PANEL_P4_HARDWARE_VERSION)
+endif()
+if(DEFINED T_PANEL_P4_BOARD)
+    string(TOLOWER "${T_PANEL_P4_BOARD}" _legacy_board)
+    unset(T_PANEL_P4_BOARD CACHE)
+    if(DEFINED T_PANEL_P4_HARDWARE_VERSION AND
+       NOT _legacy_board STREQUAL T_PANEL_P4_HARDWARE_VERSION)
+        message(FATAL_ERROR
+            "T_PANEL_P4_BOARD='${_legacy_board}' conflicts with "
+            "T_PANEL_P4_HARDWARE_VERSION='${T_PANEL_P4_HARDWARE_VERSION}'.")
     endif()
-    set(T_PANEL_P4_HARDWARE_VERSION "${_default_hardware_version}")
+    set(T_PANEL_P4_HARDWARE_VERSION "${_legacy_board}")
+elseif(NOT DEFINED T_PANEL_P4_HARDWARE_VERSION)
+    set(T_PANEL_P4_HARDWARE_VERSION "standard")
 endif()
-if(NOT DEFINED CACHE{T_PANEL_P4_HARDWARE_VERSION})
-    set(T_PANEL_P4_HARDWARE_VERSION "${T_PANEL_P4_HARDWARE_VERSION}" CACHE STRING
-        "T-Panel-P4 hardware version")
-endif()
-set_property(CACHE T_PANEL_P4_HARDWARE_VERSION PROPERTY STRINGS standard rect round)
-
-string(TOLOWER "${T_PANEL_P4_HARDWARE_VERSION}" T_PANEL_P4_HARDWARE_VERSION)
-set(_supported_hardware_versions standard rect round)
-list(FIND _supported_hardware_versions
-    "${T_PANEL_P4_HARDWARE_VERSION}" _hardware_index)
-if(_hardware_index EQUAL -1)
-    message(FATAL_ERROR
-        "Unsupported T_PANEL_P4_HARDWARE_VERSION='${T_PANEL_P4_HARDWARE_VERSION}'. "
-        "Choose one of: ${_supported_hardware_versions}")
-endif()
-
-if(T_PANEL_P4_HARDWARE_VERSION STREQUAL "standard")
-    set(T_PANEL_P4_HARDWARE_VERSION_VALUE 1)
-    set(T_PANEL_P4_HAS_ESP32C5 TRUE)
-    set(T_PANEL_P4_HAS_LORA TRUE)
-elseif(T_PANEL_P4_HARDWARE_VERSION STREQUAL "rect")
-    set(T_PANEL_P4_HARDWARE_VERSION_VALUE 2)
-    set(T_PANEL_P4_HAS_ESP32C5 FALSE)
-    set(T_PANEL_P4_HAS_LORA FALSE)
-elseif(T_PANEL_P4_HARDWARE_VERSION STREQUAL "round")
-    set(T_PANEL_P4_HARDWARE_VERSION_VALUE 3)
-    set(T_PANEL_P4_HAS_ESP32C5 TRUE)
-    set(T_PANEL_P4_HAS_LORA TRUE)
-endif()
-
-# The CMake variable above is only available while configuring the top-level
-# project. Export an integer enum through ESP-IDF's global compile definitions
-# so shared C/C++ code can select board-specific behavior with preprocessor
-# checks. The symbolic values are exported for readable comparisons.
-set(T_PANEL_P4_HARDWARE_COMPILE_DEFINITIONS
-    "T_PANEL_P4_HARDWARE_VERSION=${T_PANEL_P4_HARDWARE_VERSION_VALUE}"
-    "T_PANEL_P4_HARDWARE_VERSION_STANDARD=1"
-    "T_PANEL_P4_HARDWARE_VERSION_RECT=2"
-    "T_PANEL_P4_HARDWARE_VERSION_ROUND=3")
-
-set(T_PANEL_P4_BSP_DIR
-    "${T_PANEL_P4_PROJECT_DIR}/components/bsp/t_panel_p4")
-set(T_PANEL_P4_BSP_PROFILE_DIR
-    "${T_PANEL_P4_BSP_DIR}/profiles/${T_PANEL_P4_HARDWARE_VERSION}")
-set(T_PANEL_P4_BSP_DEFAULTS
-    "${T_PANEL_P4_BSP_PROFILE_DIR}/sdkconfig.defaults")
-set(T_PANEL_P4_BSP_LVGL_DEFAULTS
-    "${T_PANEL_P4_BSP_PROFILE_DIR}/sdkconfig.lvgl.defaults")
-
-# Keep the old board variable available to existing example CMake files and
-# build scripts without creating a second cache setting to maintain.
 set(T_PANEL_P4_BOARD "${T_PANEL_P4_HARDWARE_VERSION}")
 
-if(NOT DEFINED T_PANEL_P4_EXAMPLE)
-    set(T_PANEL_P4_EXAMPLE "factory_standard")
-endif()
-if(NOT DEFINED CACHE{T_PANEL_P4_EXAMPLE})
-    set(T_PANEL_P4_EXAMPLE "${T_PANEL_P4_EXAMPLE}" CACHE STRING
-        "Example directory under main/examples to build")
-endif()
-set_property(CACHE T_PANEL_P4_EXAMPLE PROPERTY STRINGS
-    factory_standard
-    factory_round
-    axp517
-    xl9555
-    camera
-    audio/loopback
-    audio/aec
-    audio/play_wav
-    audio/play_sd_mp3
-    sensor/qmi8658c
-    sensor/qmc6309
-    motor
-    lcd_touch
-    lr2021
-    lvgl_fps_test
-    lvgl_lcd_touch
-    rect_lowpower_test
-    deep_sleep_baseline
-    sd
-    sdio_esp32c5
-    usb_msc)
+include("${T_PANEL_P4_BSP_DIR}/profiles/profiles.cmake")
+set(T_PANEL_P4_HARDWARE_VERSION "${T_PANEL_P4_HARDWARE_VERSION}" CACHE STRING
+    "T-Panel-P4 hardware version" FORCE)
+set_property(CACHE T_PANEL_P4_HARDWARE_VERSION PROPERTY STRINGS
+    ${T_PANEL_P4_SUPPORTED_HARDWARE})
 
+# Read other profiles' numeric IDs without changing the active board.
+function(t_panel_p4_compile_definitions)
+    set(_definitions "T_PANEL_P4_HARDWARE_VERSION=${T_PANEL_P4_HARDWARE_VERSION_VALUE}")
+    foreach(_board IN LISTS T_PANEL_P4_SUPPORTED_HARDWARE)
+        include("${T_PANEL_P4_BSP_DIR}/profiles/${_board}/hardware.cmake")
+        string(TOUPPER "${_board}" _symbol)
+        list(APPEND _definitions
+            "T_PANEL_P4_HARDWARE_VERSION_${_symbol}=${T_PANEL_P4_HARDWARE_VERSION_VALUE}")
+    endforeach()
+    set(T_PANEL_P4_HARDWARE_COMPILE_DEFINITIONS "${_definitions}" PARENT_SCOPE)
+endfunction()
+t_panel_p4_compile_definitions()
+
+set(T_PANEL_P4_BSP_DEFAULTS "${T_PANEL_P4_BSP_PROFILE_DIR}/sdkconfig.defaults")
+set(T_PANEL_P4_BSP_LVGL_DEFAULTS "${T_PANEL_P4_BSP_PROFILE_DIR}/sdkconfig.lvgl.defaults")
+
+include("${CMAKE_CURRENT_LIST_DIR}/t_panel_p4_examples.cmake")
+if(NOT DEFINED T_PANEL_P4_EXAMPLE)
+    set(T_PANEL_P4_EXAMPLE "${T_PANEL_P4_DEFAULT_EXAMPLE}")
+endif()
 string(TOLOWER "${T_PANEL_P4_EXAMPLE}" T_PANEL_P4_EXAMPLE)
 string(REPLACE "\\" "/" T_PANEL_P4_EXAMPLE
     "${T_PANEL_P4_EXAMPLE}")
-if(NOT T_PANEL_P4_EXAMPLE MATCHES "^[a-z0-9][a-z0-9_/-]*$")
+if(NOT T_PANEL_P4_EXAMPLE MATCHES "${T_PANEL_P4_EXAMPLE_PATTERN}")
     message(FATAL_ERROR
         "Invalid T_PANEL_P4_EXAMPLE='${T_PANEL_P4_EXAMPLE}'")
+endif()
+
+set(T_PANEL_P4_EXAMPLE "${T_PANEL_P4_EXAMPLE}" CACHE STRING
+    "Example directory under main/examples to build" FORCE)
+set_property(CACHE T_PANEL_P4_EXAMPLE PROPERTY STRINGS ${T_PANEL_P4_EXAMPLES})
+if(NOT T_PANEL_P4_EXAMPLE IN_LIST T_PANEL_P4_EXAMPLES)
+    list(JOIN T_PANEL_P4_EXAMPLES ", " _available)
+    message(FATAL_ERROR
+        "Unknown example '${T_PANEL_P4_EXAMPLE}'. Available examples: ${_available}")
 endif()
 
 set(T_PANEL_P4_EXAMPLE_DIR
@@ -121,48 +81,24 @@ set(T_PANEL_P4_EXAMPLE_MANIFEST
     "${T_PANEL_P4_EXAMPLE_DIR}/idf_component.yml")
 set(T_PANEL_P4_EXAMPLE_DEFAULTS
     "${T_PANEL_P4_EXAMPLE_DIR}/sdkconfig.defaults")
-if(NOT EXISTS "${T_PANEL_P4_EXAMPLE_CMAKE}")
-    message(FATAL_ERROR
-        "Unknown example '${T_PANEL_P4_EXAMPLE}'. Expected: "
-        "${T_PANEL_P4_EXAMPLE_CMAKE}")
-endif()
 
-# Reject examples whose hardware feature is physically absent. This gives a
-# direct configuration error instead of a later unresolved-component error.
-set(_examples_require_esp32c5
-    sdio_esp32c5
-    factory_standard
-    factory_round)
-list(FIND _examples_require_esp32c5 "${T_PANEL_P4_EXAMPLE}"
-    _example_requires_esp32c5)
-if(_example_requires_esp32c5 GREATER -1 AND NOT T_PANEL_P4_HAS_ESP32C5)
+# Examples without a hardware contract are available on all boards.
+set(EXAMPLE_SUPPORTED_HARDWARE "")
+set(EXAMPLE_REQUIRED_FEATURES "")
+include("${T_PANEL_P4_EXAMPLE_DIR}/example.cmake" OPTIONAL)
+if(EXAMPLE_SUPPORTED_HARDWARE AND
+   NOT T_PANEL_P4_HARDWARE_VERSION IN_LIST EXAMPLE_SUPPORTED_HARDWARE)
+    list(JOIN EXAMPLE_SUPPORTED_HARDWARE "' or '" _compatible_boards)
     message(FATAL_ERROR
-        "Example '${T_PANEL_P4_EXAMPLE}' requires the ESP32-C5 slave, but "
-        "hardware version '${T_PANEL_P4_HARDWARE_VERSION}' has no ESP32-C5.")
+        "Example '${T_PANEL_P4_EXAMPLE}' requires '${_compatible_boards}' hardware.")
 endif()
-
-if(T_PANEL_P4_EXAMPLE STREQUAL "lr2021" AND NOT T_PANEL_P4_HAS_LORA)
-    message(FATAL_ERROR
-        "Example 'lr2021' requires the LoRa module, but hardware version "
-        "'${T_PANEL_P4_HARDWARE_VERSION}' has no LoRa module.")
-endif()
-
-# Factory UIs and the low-power example still need matching hardware.
-# Shared examples such as axp517 and lcd_touch work on all profiles.
-set(_standard_only factory_standard)
-set(_round_only factory_round)
-set(_rect_only rect_lowpower_test audio/aec sensor/qmi8658c sensor/qmc6309 motor)
-foreach(_profile IN LISTS _supported_hardware_versions)
-    if(T_PANEL_P4_EXAMPLE IN_LIST _${_profile}_only AND
-       NOT T_PANEL_P4_HARDWARE_VERSION STREQUAL _profile)
+foreach(_feature IN LISTS EXAMPLE_REQUIRED_FEATURES)
+    if(NOT _feature IN_LIST T_PANEL_P4_FEATURES)
         message(FATAL_ERROR
-            "Example '${T_PANEL_P4_EXAMPLE}' requires '${_profile}' hardware.")
+            "Example '${T_PANEL_P4_EXAMPLE}' requires '${_feature}', which is "
+            "unavailable on '${T_PANEL_P4_HARDWARE_VERSION}' hardware.")
     endif()
 endforeach()
-if(T_PANEL_P4_EXAMPLE STREQUAL "xl9555" AND
-   T_PANEL_P4_HARDWARE_VERSION STREQUAL "rect")
-    message(FATAL_ERROR "Example 'xl9555' requires the XL9555 on standard or round hardware.")
-endif()
 
 message(STATUS "T-Panel-P4 hardware version: ${T_PANEL_P4_HARDWARE_VERSION}")
 message(STATUS "T-Panel-P4 BSP: ${T_PANEL_P4_BSP_DIR}")

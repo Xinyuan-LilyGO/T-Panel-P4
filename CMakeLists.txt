@@ -87,29 +87,18 @@ set(COMPONENT_DIRS
     "${_generated_main_dir}"
     "${T_PANEL_P4_BSP_DIR}"
     "${CMAKE_CURRENT_LIST_DIR}/components/lvgl_page_manager"
+    # "${CMAKE_CURRENT_LIST_DIR}/components/peripheral_drivers_lib"
 )
 
-set(_c5_examples
-    sdio_esp32c5
-    factory_standard
-    factory_round)
-list(FIND _c5_examples "${T_PANEL_P4_EXAMPLE}" _c5_example_index)
-if(T_PANEL_P4_HAS_ESP32C5 AND NOT _c5_example_index EQUAL -1)
-    list(APPEND COMPONENT_DIRS
-        "${CMAKE_CURRENT_LIST_DIR}/components/connectivity/esp32c5_connectivity"
-    )
+if("esp32c5" IN_LIST T_PANEL_P4_FEATURES)
     # esp_wifi_remote 1.6.x names its IDF-specific Kconfig by major.minor.
     # Set this before project.cmake discovers and evaluates managed components.
     set(ENV{ESP_IDF_VERSION} "5.5")
-else()
-    # Rect hardware has no ESP32-C5 slave. Keep this component out of the
-    # dependency graph even when an old build directory or manifest mentions it.
-    list(APPEND EXCLUDE_COMPONENTS esp32c5_connectivity)
 endif()
 
 set(ENV{T_PANEL_P4_BSP_PROFILE} "${T_PANEL_P4_HARDWARE_VERSION}")
 
-if(NOT T_PANEL_P4_HAS_LORA)
+if(NOT "lora" IN_LIST T_PANEL_P4_FEATURES)
     # Rect hardware has no LoRa module, so do not discover the managed
     # RadioLib component for any rect example.
     list(APPEND EXCLUDE_COMPONENTS jgromes__radiolib)
@@ -117,16 +106,16 @@ endif()
 
 # Permit reproducible offline builds after managed dependencies are present.
 if("$ENV{IDF_COMPONENT_MANAGER}" STREQUAL "0")
-    if(T_PANEL_P4_HAS_LORA)
+    if("esp32c5" IN_LIST T_PANEL_P4_FEATURES)
         list(APPEND COMPONENT_DIRS
-            "${CMAKE_CURRENT_LIST_DIR}/managed_components/jgromes__radiolib"
-            "${CMAKE_CURRENT_LIST_DIR}/managed_components/lvgl__lvgl"
-        )
-    else()
-        list(APPEND COMPONENT_DIRS
-            "${CMAKE_CURRENT_LIST_DIR}/managed_components/lvgl__lvgl"
+            "${CMAKE_CURRENT_LIST_DIR}/managed_components/espressif__esp_hosted"
+            "${CMAKE_CURRENT_LIST_DIR}/managed_components/espressif__esp_wifi_remote"
         )
     endif()
+    if("lora" IN_LIST T_PANEL_P4_FEATURES)
+        list(APPEND COMPONENT_DIRS "${CMAKE_CURRENT_LIST_DIR}/managed_components/jgromes__radiolib")
+    endif()
+    list(APPEND COMPONENT_DIRS "${CMAKE_CURRENT_LIST_DIR}/managed_components/lvgl__lvgl")
 endif()
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
@@ -136,6 +125,13 @@ include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 # context and cannot see ordinary top-level CMake variables.
 idf_build_set_property(COMPILE_DEFINITIONS
     "${T_PANEL_P4_HARDWARE_COMPILE_DEFINITIONS}" APPEND)
+
+# Temporary workaround for esp_hosted with GCC stringop-overread warning.
+idf_build_set_property(
+    COMPILE_OPTIONS
+    "-Wno-error=stringop-overread"
+    APPEND
+)
 
 idf_build_set_property(MINIMAL_BUILD ON)
 string(REPLACE "/" "-" _project_example "${T_PANEL_P4_EXAMPLE}")
@@ -154,4 +150,3 @@ endif()
 
 message(STATUS "T-Panel-P4 example: ${T_PANEL_P4_EXAMPLE}")
 message(STATUS "T-Panel-P4 build directory: ${CMAKE_BINARY_DIR}")
-

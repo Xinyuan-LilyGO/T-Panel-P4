@@ -83,30 +83,31 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE::detail
 
         const gpio_num_t gpio = static_cast<gpio_num_t>(interrupt_number);
         const gpio_int_type_t trigger = static_cast<gpio_int_type_t>(mode & 0x07U);
-        esp_err_t error = gpio_install_isr_service(0);
-        if (error != ESP_OK && error != ESP_ERR_INVALID_STATE)
-        {
-            recordError(error);
-            return;
-        }
-
-        error = gpio_set_direction(gpio, GPIO_MODE_INPUT);
+        esp_err_t error = gpio_set_direction(gpio, GPIO_MODE_INPUT);
         if (error == ESP_OK)
             error = gpio_set_intr_type(gpio, trigger);
         if (error == ESP_OK)
+        {
+            // The display, touch or power driver may already own the global service.
+            // handler_add enables the pin, so publish the callback first.
+            interrupt_callback_ = callback;
             error = gpio_isr_handler_add(gpio, gpioIsr, this);
-        if (error == ESP_OK)
-            error = gpio_intr_enable(gpio);
+            if (error == ESP_ERR_INVALID_STATE)
+            {
+                error = gpio_install_isr_service(0);
+                if (error == ESP_OK || error == ESP_ERR_INVALID_STATE)
+                    error = gpio_isr_handler_add(gpio, gpioIsr, this);
+            }
+        }
         if (error != ESP_OK)
         {
+            interrupt_callback_ = nullptr;
             recordError(error);
-            (void)gpio_isr_handler_remove(gpio);
             (void)gpio_set_intr_type(gpio, GPIO_INTR_DISABLE);
             return;
         }
 
         interrupt_gpio_ = gpio;
-        interrupt_callback_ = callback;
     }
 
     void RadioLibEspIdfHal::detachInterrupt(std::uint32_t interrupt_number)

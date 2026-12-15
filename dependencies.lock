@@ -81,12 +81,12 @@ dependencies:
       type: service
     version: 2.12.13
   espressif/esp_muxer:
-    component_hash: 0c474253d2bbb493f1e2f1fa4e8c790290bedb99ce74de843d218765e2a56c9b
+    component_hash: fd0719e2d5210af61681b4e33e30124331545d2171fe0ab36741e5c9c71a3cbe
     dependencies: []
     source:
       registry_url: https://components.espressif.com
       type: service
-    version: 1.2.4
+    version: 1.2.5
   espressif/esp_serial_slave_link:
     component_hash: ac1776806de0a6e371c84e87898bb983e19ce62aa7f1e2e5c4a3b0234a575d2c
     dependencies:
@@ -192,7 +192,7 @@ dependencies:
       type: service
     version: 1.0.0
   espressif/tinyusb:
-    component_hash: a9b4a654cd7239b2d7d6240465a773e06fe7b689e5971ea79ba651d0c1101644
+    component_hash: 95e10bf67a64897daadb95681c032cfbbdc77240931fc23f47709a254a3db290
     dependencies:
     - name: idf
       require: private
@@ -206,7 +206,7 @@ dependencies:
     - esp32p4
     - esp32h4
     - esp32s31
-    version: 0.21.0~5
+    version: 0.21.0~6
   espressif/wifi_remote_over_eppp:
     component_hash: 1fd6968af20f0b19e421f6b519b0a8caf81d689afc3783b564c28559e45f66ef
     dependencies:
@@ -243,13 +243,13 @@ dependencies:
       type: service
     version: 9.5.0
   peripheral_drivers_lib:
-    component_hash: 4157cd31ed06a7b15e352f7e94a279dc66d217612e012a93a88fb45475ac553e
+    component_hash: ad0f7648721b609319879ae6cfade9903f731bd3fddd83f8fa173ee47ffe1bce
     dependencies: []
     source:
       git: https://github.com/AQiang77/Peripheral_dirvers_lib.git
       path: .
       type: git
-    version: c05254409378405a9853bb0baa124ddc00abca94
+    version: 2fa61e88d1488195efc3701c2ce40d9f627c2d1c
 direct_dependencies:
 - espressif/esp_audio_codec
 - espressif/esp_audio_effects
@@ -265,6 +265,6 @@ direct_dependencies:
 - jgromes/radiolib
 - lvgl/lvgl
 - peripheral_drivers_lib
-manifest_hash: 7758d330189f2cd8867f46395057f8e8681bcf647fbf03cc74a90f27d941a94c
+manifest_hash: 56797391210879bfdd1de9058910facfa02653ea863f3fff4e1de1bfcbb1804f
 target: esp32p4
 version: 2.0.0

@@ -1,32 +1,39 @@
 [CmdletBinding()]
 param(
-    [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9_/-]*$')]
-    [string]$Example = 'factory_standard',
+    [string]$Example,
 
     [ValidateSet('standard', 'rect', 'round')]
     [string]$HardwareVersion = 'standard',
 
-    [ValidateSet('build', 'flash', 'monitor', 'flash-monitor', 'menuconfig', 'reconfigure', 'fullclean')]
+    [ValidateSet('build', 'flash', 'monitor', 'flash-monitor', 'menuconfig', 'reconfigure', 'fullclean', 'list')]
     [string]$Action = 'build',
 
     [string]$Port = ''
 )
 
 $ErrorActionPreference = 'Stop'
+$available = @(& cmake -P (Join-Path $PSScriptRoot 'cmake/t_panel_p4_examples.cmake'))
+if ($LASTEXITCODE -ne 0 -or -not $available.Count) {
+    throw 'Cannot discover firmware examples under main/examples.'
+}
+if ($Action -eq 'list') {
+    $available
+    return
+}
+
 $HardwareVersion = $HardwareVersion.ToLowerInvariant()
+if (-not $PSBoundParameters.ContainsKey('Example')) {
+    $profiles = Join-Path $PSScriptRoot 'components/bsp/t_panel_p4/profiles/profiles.cmake'
+    $Example = & cmake "-DT_PANEL_P4_HARDWARE_VERSION=$HardwareVersion" -P $profiles
+    if ($LASTEXITCODE -ne 0 -or -not $Example) {
+        throw "Cannot resolve the default example for '$HardwareVersion'."
+    }
+}
 $Example = $Example.ToLowerInvariant().Replace('\', '/')
-$exampleSegments = $Example -split '/'
-if ($exampleSegments | Where-Object { $_ -in @('', '.', '..') }) {
+if ($Example -cnotmatch '^[a-z0-9][a-z0-9_-]*(/[a-z0-9][a-z0-9_-]*)*\z') {
     throw "Invalid example path '$Example'. Use a directory below main/examples."
 }
-$exampleCMake = Join-Path $PSScriptRoot "main/examples/$Example/CMakeLists.txt"
-if (-not (Test-Path -LiteralPath $exampleCMake -PathType Leaf)) {
-    $exampleRoot = Join-Path $PSScriptRoot 'main/examples'
-    $available = Get-ChildItem -LiteralPath $exampleRoot -Directory -Recurse |
-        Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'CMakeLists.txt') } |
-        ForEach-Object {
-            $_.FullName.Substring($exampleRoot.Length + 1).Replace('\', '/')
-        }
+if ($Example -cnotin $available) {
     throw "Unknown example '$Example'. Available examples: $($available -join ', ')"
 }
 

@@ -458,6 +458,19 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
         csi_config.queue_items = 1;
         csi_config.byte_swap_en = false;
         csi_config.bk_buffer_dis = true;
+        // The ESP-IDF CSI driver uses the "CSI" log tag. Keep its debug
+        // diagnostics enabled while bringing up a sensor or MIPI adapter;
+        // this exposes controller/transaction failures that otherwise appear
+        // only as an application-level frame timeout.
+        esp_log_level_set("CSI", ESP_LOG_DEBUG);
+        ESP_LOGI(kTag, "CSI config: ctlr=%d %ux%u, %u lane at %lu Mbps, input=%d output=%d",
+                 csi_config.ctlr_id,
+                 static_cast<unsigned int>(csi_config.h_res),
+                 static_cast<unsigned int>(csi_config.v_res),
+                 static_cast<unsigned int>(csi_config.data_lane_num),
+                 static_cast<unsigned long>(csi_config.lane_bit_rate_mbps),
+                 static_cast<int>(csi_config.input_data_color_type),
+                 static_cast<int>(csi_config.output_data_color_type));
         error = esp_cam_new_csi_ctlr(&csi_config, &state.controller);
         if (error != ESP_OK)
             return fail(error);

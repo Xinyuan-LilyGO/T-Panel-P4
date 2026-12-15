@@ -1,38 +1,36 @@
-#include <bsp/api/board.hpp>
+#include "music_runtime.hpp"
+#include "music_file.hpp"
+#include "music_memory.hpp"
+#include "music_profile.hpp"
 
 #include <algorithm>
 #include <atomic>
-#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <limits>
 #include <new>
 #include <string>
 #include <sys/stat.h>
-#include <vector>
-
 #include "esp_heap_caps.h"
 #include "freertos/idf_additions.h"
 #include <esp_audio_simple_player.h>
 #include <esp_audio_simple_player_advance.h>
+#include <esp_gmf_err.h>
 #include <esp_gmf_pipeline.h>
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/event_groups.h>
 #include <freertos/queue.h>
-#include <freertos/semphr.h>
+#include <freertos/stream_buffer.h>
 #include <freertos/task.h>
 
 namespace bsp::T_PANEL_P4_BSP_NAMESPACE
 {
-    constexpr char kTag[] = "t_panel_p4_music";
-    constexpr std::size_t kPathBytes = 192U;
-    constexpr std::size_t kMaxId3Bytes = 1024U * 1024U;
+    using namespace music_pcm_output;
     constexpr EventBits_t kCommandComplete = BIT0;
     constexpr std::uint32_t kCommandTimeoutMs = 5000U;
     constexpr std::uint32_t kPlayCommandTimeoutMs = 1000U;
-    constexpr std::uint32_t kOutputTimeoutMs = 1000U;
     constexpr std::uint32_t kPlaybackStallTimeoutMs = 10000U;
 
     enum class CommandType : std::uint8_t
@@ -54,365 +52,11 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
         MusicProbe probe{};
         bool has_probe{};
         bool difference_mono{};
-    };
-
-    struct MusicRuntime
-    {
-        Board *board{};
-        TaskHandle_t task{};
-        QueueHandle_t commands{};
-        SemaphoreHandle_t command_mutex{};
-        EventGroupHandle_t command_events{};
-        esp_asp_handle_t player{};
-
-        std::atomic<bool> task_exited{false};
-        std::atomic<bool> playing{false};
-        std::atomic<bool> paused{false};
-        std::atomic<bool> difference_mono{false};
-        std::atomic<bool> output_callback_active{false};
-        std::atomic<MusicState> state{MusicState::idle};
-        std::atomic<MusicFormat> format{};
-        std::atomic<std::uint32_t> position_ms{0};
-        std::atomic<std::uint32_t> duration_ms{0};
-        std::atomic<std::uint8_t> level_percent{0};
-        std::array<std::int16_t, 64> waveform{};
-        std::atomic<esp_err_t> last_error{ESP_OK};
-        std::atomic<std::uint32_t> next_sequence{0};
-        std::atomic<std::uint32_t> completed_sequence{0};
-        std::atomic<esp_err_t> completed_result{ESP_OK};
-        std::atomic<std::uint32_t> output_calls{0};
-        std::atomic<std::uint32_t> output_bytes{0};
-        std::atomic<std::uint32_t> output_short_writes{0};
-        std::atomic<std::uint32_t> output_errors{0};
-        std::atomic<std::uint32_t> playback_timeouts{0};
-        std::atomic<std::uint32_t> command_timeouts{0};
-        std::atomic<std::uint32_t> stack_high_watermark_words{0};
-
-        char path[kPathBytes]{};
-        portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
-        MusicEventCallback callback{};
-        void *callback_context{};
-        MusicNextTrackCallback next_track_callback{};
-        void *next_track_context{};
-        std::atomic<bool> playback_done{false};
-        std::atomic<bool> playback_error{false};
-        std::atomic<int64_t> last_output_us{0};
-        std::atomic_flag initialize_lock = ATOMIC_FLAG_INIT;
+        bool buffered_output{};
     };
 
     namespace
     {
-
-        std::uint32_t read_be32(const std::uint8_t *data) noexcept
-        {
-            return (static_cast<std::uint32_t>(data[0]) << 24U) |
-                   (static_cast<std::uint32_t>(data[1]) << 16U) |
-                   (static_cast<std::uint32_t>(data[2]) << 8U) |
-                   static_cast<std::uint32_t>(data[3]);
-        }
-
-        std::uint16_t read_le16(const std::uint8_t *data) noexcept
-        {
-            return static_cast<std::uint16_t>(data[0] | data[1] << 8U);
-        }
-
-        std::uint32_t read_le32(const std::uint8_t *data) noexcept
-        {
-            return static_cast<std::uint32_t>(data[0]) |
-                   (static_cast<std::uint32_t>(data[1]) << 8U) |
-                   (static_cast<std::uint32_t>(data[2]) << 16U) |
-                   (static_cast<std::uint32_t>(data[3]) << 24U);
-        }
-
-        std::uint32_t read_syncsafe32(const std::uint8_t *data) noexcept
-        {
-            return (static_cast<std::uint32_t>(data[0] & 0x7FU) << 21U) |
-                   (static_cast<std::uint32_t>(data[1] & 0x7FU) << 14U) |
-                   (static_cast<std::uint32_t>(data[2] & 0x7FU) << 7U) |
-                   static_cast<std::uint32_t>(data[3] & 0x7FU);
-        }
-
-        std::string lower_extension(const char *path)
-        {
-            if (path == nullptr)
-                return {};
-            const char *extension = std::strrchr(path, '.');
-            if (extension == nullptr)
-                return {};
-            std::string result(extension);
-            std::transform(result.begin(), result.end(), result.begin(), [](unsigned char value)
-                           { return static_cast<char>(std::tolower(value)); });
-            return result;
-        }
-
-        MusicCodec codec_from_extension(const std::string &extension) noexcept
-        {
-            if (extension == ".mp3")
-                return MusicCodec::mp3;
-            if (extension == ".wav")
-                return MusicCodec::wav;
-            if (extension == ".aac")
-                return MusicCodec::aac;
-            if (extension == ".flac")
-                return MusicCodec::flac;
-            if (extension == ".m4a" || extension == ".mp4")
-                return MusicCodec::m4a;
-            if (extension == ".opus" || extension == ".ogg")
-                return MusicCodec::opus;
-            if (extension == ".ts")
-                return MusicCodec::ts;
-            return MusicCodec::unknown;
-        }
-
-        esp_err_t probe_mp3(FILE *file, std::uint64_t file_size, MusicProbe &probe)
-        {
-            std::uint8_t header[10]{};
-            std::uint64_t offset = 0;
-            if (file_size >= sizeof(header) &&
-                std::fread(header, 1, sizeof(header), file) == sizeof(header) &&
-                std::memcmp(header, "ID3", 3) == 0 && header[3] >= 3 && header[3] <= 4)
-            {
-                const std::uint64_t tag_size = read_syncsafe32(header + 6U);
-                offset = 10U + tag_size + ((header[5] & 0x10U) != 0U ? 10U : 0U);
-                probe.has_id3 = true;
-            }
-
-            if (offset + 4U > file_size ||
-                std::fseek(file, static_cast<long>(offset), SEEK_SET) != 0)
-                return ESP_ERR_INVALID_SIZE;
-
-            constexpr std::uint32_t kMaxScanBytes = 256U * 1024U;
-            const std::uint64_t scan_end =
-                std::min<std::uint64_t>(file_size - 4U, offset + kMaxScanBytes);
-            /* Read the scan window in blocks. The previous implementation
-             * performed one fseek/fread pair for every byte, which made
-             * playlist creation very slow on an SD card. */
-            auto parse_frame = [&](const std::uint8_t *frame, std::uint64_t position) -> bool
-            {
-                const std::uint32_t value = read_be32(frame);
-                if ((value & 0xFFE00000U) != 0xFFE00000U)
-                    return false;
-                const std::uint32_t version = (value >> 19U) & 0x3U;
-                const std::uint32_t layer = (value >> 17U) & 0x3U;
-                const std::uint32_t bitrate_index = (value >> 12U) & 0xFU;
-                const std::uint32_t sample_index = (value >> 10U) & 0x3U;
-                if (version == 1U || layer != 1U || bitrate_index == 0U || bitrate_index == 15U ||
-                    sample_index >= 3U)
-                    return false;
-
-                constexpr int kMpeg1Bitrates[] = {32,  40,  48,  56,  64,  80,  96,
-                                                  112, 128, 160, 192, 224, 256, 320};
-                constexpr int kMpeg2Bitrates[] = {8,  16, 24, 32,  40,  48,  56,
-                                                  64, 80, 96, 112, 128, 144, 160};
-                constexpr int kMpeg1Rates[] = {44100, 48000, 32000};
-
-                constexpr int kMpeg2Rates[] = {22050, 24000, 16000};
-                constexpr int kMpeg25Rates[] = {11025, 12000, 8000};
-                const bool mpeg1 = version == 3U;
-                const int *bitrates = mpeg1 ? kMpeg1Bitrates : kMpeg2Bitrates;
-                const int *rates =
-                    version == 2U ? kMpeg2Rates : (version == 0U ? kMpeg25Rates : kMpeg1Rates);
-                const int bitrate = bitrates[bitrate_index - 1U] * 1000;
-                const int sample_rate = rates[sample_index];
-                const std::uint8_t channels = ((value >> 6U) & 0x3U) == 3U ? 1U : 2U;
-                probe.format.codec = MusicCodec::mp3;
-                probe.format.sample_rate_hz = sample_rate;
-                probe.format.bitrate_bps = bitrate;
-                probe.format.channels = channels;
-                probe.format.bits_per_sample = 16U;
-                const std::uint64_t audio_bytes = file_size - position;
-                probe.duration_ms = static_cast<std::uint32_t>(std::min<std::uint64_t>(
-                    audio_bytes * 8000ULL / static_cast<std::uint64_t>(bitrate),
-                    std::numeric_limits<std::uint32_t>::max()));
-                return true;
-            };
-
-            constexpr std::size_t kScanBufferSize = 4096U;
-            std::uint8_t scan_buffer[kScanBufferSize + 3U]{};
-            std::size_t carry = 0U;
-            std::uint64_t buffer_position = offset;
-            const std::uint64_t scan_limit = scan_end + 4U;
-            while (buffer_position + carry < scan_limit)
-            {
-                const std::size_t capacity = sizeof(scan_buffer) - carry;
-                const std::uint64_t remaining = scan_limit - (buffer_position + carry);
-                const std::size_t request =
-                    static_cast<std::size_t>(std::min<std::uint64_t>(capacity, remaining));
-                const std::size_t read = std::fread(scan_buffer + carry, 1, request, file);
-                if (read == 0U)
-                    break;
-                const std::size_t available = carry + read;
-                for (std::size_t index = 0U; index + 4U <= available; ++index)
-                {
-                    const std::uint64_t position = buffer_position + index;
-                    if (position > scan_end)
-                        break;
-                    if (parse_frame(scan_buffer + index, position))
-                        return ESP_OK;
-                }
-                carry = available < 3U ? available : 3U;
-                if (carry > 0U)
-                    std::memmove(scan_buffer, scan_buffer + available - carry, carry);
-                buffer_position += available - carry;
-            }
-            return ESP_ERR_NOT_SUPPORTED;
-        }
-
-        esp_err_t probe_wav(FILE *file, std::uint64_t file_size, MusicProbe &probe)
-        {
-            std::uint8_t header[12]{};
-            if (file_size < sizeof(header) || std::fseek(file, 0, SEEK_SET) != 0 ||
-                std::fread(header, 1, sizeof(header), file) != sizeof(header) ||
-                std::memcmp(header, "RIFF", 4) != 0 || std::memcmp(header + 8U, "WAVE", 4) != 0)
-                return ESP_ERR_NOT_SUPPORTED;
-
-            bool found_format = false;
-            bool found_data = false;
-            std::uint32_t sample_rate = 0;
-            std::uint16_t channels = 0;
-            std::uint16_t bits = 0;
-            std::uint32_t data_size = 0;
-            std::uint64_t offset = 12U;
-            while (offset + 8U <= file_size)
-            {
-                std::uint8_t chunk[8]{};
-                if (std::fseek(file, static_cast<long>(offset), SEEK_SET) != 0 ||
-                    std::fread(chunk, 1, sizeof(chunk), file) != sizeof(chunk))
-                    return ESP_ERR_INVALID_SIZE;
-                const std::uint32_t size = read_le32(chunk + 4U);
-                const std::uint64_t payload = offset + 8U;
-                if (payload + size > file_size)
-                    return ESP_ERR_INVALID_SIZE;
-                if (std::memcmp(chunk, "fmt ", 4) == 0 && size >= 16U)
-                {
-                    std::uint8_t format[16]{};
-                    if (std::fseek(file, static_cast<long>(payload), SEEK_SET) != 0 ||
-                        std::fread(format, 1, sizeof(format), file) != sizeof(format))
-                        return ESP_ERR_INVALID_SIZE;
-                    if (read_le16(format) != 1U && read_le16(format) != 3U)
-                        return ESP_ERR_NOT_SUPPORTED;
-                    channels = read_le16(format + 2U);
-                    sample_rate = read_le32(format + 4U);
-                    bits = read_le16(format + 14U);
-                    found_format = channels != 0U && sample_rate != 0U && bits != 0U;
-                }
-                else if (std::memcmp(chunk, "data", 4) == 0 && !found_data)
-                {
-                    data_size = size;
-                    found_data = true;
-                }
-                offset = payload + size + (size & 1U);
-            }
-            if (!found_format || !found_data)
-                return ESP_ERR_NOT_SUPPORTED;
-            const std::uint64_t byte_rate =
-                static_cast<std::uint64_t>(sample_rate) * channels * bits / 8U;
-            if (byte_rate == 0U)
-                return ESP_ERR_INVALID_SIZE;
-            probe.format.codec = MusicCodec::wav;
-            probe.format.sample_rate_hz = static_cast<std::int32_t>(sample_rate);
-            probe.format.bitrate_bps = static_cast<std::int32_t>(byte_rate * 8U);
-            probe.format.channels = static_cast<std::uint8_t>(channels);
-            probe.format.bits_per_sample = static_cast<std::uint8_t>(bits);
-            probe.duration_ms = static_cast<std::uint32_t>(
-                std::min<std::uint64_t>(static_cast<std::uint64_t>(data_size) * 1000ULL / byte_rate,
-                                        std::numeric_limits<std::uint32_t>::max()));
-            return ESP_OK;
-        }
-
-        esp_err_t probe_flac(FILE *file, std::uint64_t file_size, MusicProbe &probe)
-        {
-            std::uint8_t stream_info[42]{};
-            if (file_size < sizeof(stream_info) || std::fseek(file, 0, SEEK_SET) != 0 ||
-                std::fread(stream_info, 1, sizeof(stream_info), file) != sizeof(stream_info) ||
-                std::memcmp(stream_info, "fLaC", 4) != 0 ||
-
-                (stream_info[4] & 0x7FU) != 0U ||
-                ((static_cast<std::uint32_t>(stream_info[5]) << 16U) |
-                 (static_cast<std::uint32_t>(stream_info[6]) << 8U) | stream_info[7]) < 34U)
-                return ESP_ERR_NOT_SUPPORTED;
-            const std::uint32_t sample_rate = (static_cast<std::uint32_t>(stream_info[18]) << 12U) |
-                                              (static_cast<std::uint32_t>(stream_info[19]) << 4U) |
-                                              (stream_info[20] >> 4U);
-            const std::uint8_t channels =
-                static_cast<std::uint8_t>(((stream_info[20] >> 1U) & 0x7U) + 1U);
-            const std::uint8_t bits = static_cast<std::uint8_t>(
-                (((stream_info[20] & 0x1U) << 4U) | (stream_info[21] >> 4U)) + 1U);
-            const std::uint64_t samples =
-                (static_cast<std::uint64_t>(stream_info[21] & 0x0FU) << 32U) |
-                (static_cast<std::uint64_t>(stream_info[22]) << 24U) |
-                (static_cast<std::uint64_t>(stream_info[23]) << 16U) |
-                (static_cast<std::uint64_t>(stream_info[24]) << 8U) | stream_info[25];
-            if (sample_rate == 0U || samples == 0U)
-                return ESP_ERR_NOT_SUPPORTED;
-            probe.format.codec = MusicCodec::flac;
-            probe.format.sample_rate_hz = static_cast<std::int32_t>(sample_rate);
-            probe.format.channels = channels;
-            probe.format.bits_per_sample = bits;
-            probe.format.bitrate_bps = static_cast<std::int32_t>(
-                static_cast<std::uint64_t>(file_size) * 8ULL * sample_rate / samples);
-            probe.duration_ms = static_cast<std::uint32_t>(std::min<std::uint64_t>(
-                samples * 1000ULL / sample_rate, std::numeric_limits<std::uint32_t>::max()));
-            return ESP_OK;
-        }
-
-        esp_err_t probe_aac(FILE *file, std::uint64_t file_size, MusicProbe &probe)
-        {
-            std::uint8_t header[7]{};
-            if (file_size < sizeof(header) || std::fseek(file, 0, SEEK_SET) != 0 ||
-                std::fread(header, 1, sizeof(header), file) != sizeof(header) ||
-                header[0] != 0xFFU || (header[1] & 0xF6U) != 0xF0U)
-                return ESP_ERR_NOT_SUPPORTED;
-            constexpr int kRates[] = {96000, 88200, 64000, 48000, 44100, 32000, 24000,
-                                      22050, 16000, 12000, 11025, 8000,  7350};
-            const std::uint32_t rate_index = (header[2] >> 2U) & 0x0FU;
-            if (rate_index >= sizeof(kRates) / sizeof(kRates[0]))
-                return ESP_ERR_NOT_SUPPORTED;
-            const std::uint8_t channels =
-                static_cast<std::uint8_t>(((header[2] & 0x1U) << 2U) | (header[3] >> 6U));
-            if (channels == 0U)
-                return ESP_ERR_NOT_SUPPORTED;
-            probe.format.codec = MusicCodec::aac;
-            probe.format.sample_rate_hz = kRates[rate_index];
-            probe.format.channels = channels;
-            probe.format.bits_per_sample = 16U;
-            return ESP_OK;
-        }
-
-        esp_err_t probe_file(const char *path, MusicProbe &probe)
-        {
-            probe = MusicProbe{};
-            if (path == nullptr)
-                return ESP_ERR_INVALID_ARG;
-            FILE *file = std::fopen(path, "rb");
-            if (file == nullptr)
-                return ESP_ERR_NOT_FOUND;
-            if (std::fseek(file, 0, SEEK_END) != 0)
-            {
-                std::fclose(file);
-                return ESP_ERR_INVALID_SIZE;
-            }
-            const long size = std::ftell(file);
-            const std::uint64_t file_size = size < 0 ? 0U : static_cast<std::uint64_t>(size);
-            const std::string extension = lower_extension(path);
-            std::uint8_t magic[4]{};
-            std::fseek(file, 0, SEEK_SET);
-            const std::size_t magic_size = std::fread(magic, 1, sizeof(magic), file);
-            esp_err_t result = ESP_ERR_NOT_SUPPORTED;
-            if (magic_size == sizeof(magic) && std::memcmp(magic, "RIFF", 4) == 0)
-                result = probe_wav(file, file_size, probe);
-            else if (magic_size == sizeof(magic) && std::memcmp(magic, "fLaC", 4) == 0)
-                result = probe_flac(file, file_size, probe);
-            else if (extension == ".mp3")
-                result = probe_mp3(file, file_size, probe);
-            else if (extension == ".aac")
-                result = probe_aac(file, file_size, probe);
-            else
-                probe.format.codec = codec_from_extension(extension);
-            std::fclose(file);
-            return result == ESP_OK || probe.format.codec != MusicCodec::unknown ? ESP_OK : result;
-        }
-
         void notify_event(MusicRuntime &rt, const MusicEvent &event)
         {
             portENTER_CRITICAL(&rt.lock);
@@ -442,104 +86,6 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
             std::memcpy(event.path.data(), rt.path, event.path.size());
             portEXIT_CRITICAL(&rt.lock);
             notify_event(rt, event);
-        }
-
-        int player_output_cb(std::uint8_t *data, int data_size, void *context)
-        {
-            auto *rt = static_cast<MusicRuntime *>(context);
-            if (rt == nullptr || data == nullptr || data_size <= 0 || rt->board == nullptr)
-                return ESP_FAIL;
-            if (rt->playback_done.load())
-                return ESP_FAIL;
-
-            rt->output_callback_active.store(true);
-            // Close the race with stop_pipeline() between the first done check
-            // and publishing callback activity. No writes may start after stop.
-            if (rt->playback_done.load())
-            {
-                rt->output_callback_active.store(false);
-                return ESP_FAIL;
-            }
-            rt->last_output_us.store(esp_timer_get_time());
-            ++rt->output_calls;
-            if (rt->difference_mono.load())
-            {
-                // Work in bytes: decoder buffers need not be int16_t-aligned.
-                for (int offset = 0; offset + 3 < data_size; offset += 4)
-                {
-                    std::int16_t left{}, right{};
-                    std::memcpy(&left, data + offset, sizeof(left));
-                    std::memcpy(&right, data + offset + sizeof(left), sizeof(right));
-                    const auto mono = static_cast<std::int16_t>(
-                        (static_cast<std::int32_t>(right) - left) / 2);
-                    std::memcpy(data + offset, &mono, sizeof(mono));
-                    std::memcpy(data + offset + sizeof(mono), &mono, sizeof(mono));
-                }
-            }
-            std::uint32_t peak = 0U;
-            for (int offset = 0; offset + 1 < data_size; offset += 8)
-            {
-                std::int16_t sample = 0;
-                std::memcpy(&sample, data + offset, sizeof(sample));
-                const std::uint32_t magnitude =
-                    sample == INT16_MIN ? 32768U
-                                        : static_cast<std::uint32_t>(sample < 0 ? -sample : sample);
-                peak = std::max(peak, magnitude);
-            }
-            rt->level_percent.store(
-                static_cast<std::uint8_t>(std::min<std::uint32_t>(100U, peak * 100U / 32768U)));
-            std::array<std::int16_t, 64> waveform{};
-            const std::size_t sample_count =
-                static_cast<std::size_t>(data_size) / sizeof(std::int16_t);
-            for (std::size_t index = 0U; sample_count > 0U && index < waveform.size(); ++index)
-            {
-                const std::size_t sample_index =
-                    sample_count > 1U ? index * (sample_count - 1U) / (waveform.size() - 1U) : 0U;
-                std::memcpy(&waveform[index], data + sample_index * sizeof(std::int16_t),
-                            sizeof(std::int16_t));
-            }
-            portENTER_CRITICAL(&rt->lock);
-            rt->waveform = waveform;
-            portEXIT_CRITICAL(&rt->lock);
-            if (rt->playback_done.load())
-            {
-                rt->output_callback_active.store(false);
-                return ESP_FAIL;
-            }
-            std::size_t total = 0U;
-            const int64_t deadline =
-                esp_timer_get_time() + static_cast<int64_t>(kOutputTimeoutMs) * 1000LL;
-            esp_err_t result = ESP_OK;
-            while (total < static_cast<std::size_t>(data_size))
-            {
-                if (rt->playback_done.load())
-                {
-                    rt->output_callback_active.store(false);
-                    return ESP_FAIL;
-                }
-                std::size_t written = 0U;
-                const std::uint32_t remaining_ms =
-                    esp_timer_get_time() >= deadline
-                        ? 0U
-                        : static_cast<std::uint32_t>((deadline - esp_timer_get_time()) / 1000LL);
-                result =
-                    rt->board->writeAudio(data + total, static_cast<std::size_t>(data_size) - total,
-                                          written, remaining_ms);
-                total += written;
-                rt->output_bytes.fetch_add(static_cast<std::uint32_t>(written));
-                if (written == 0U || result != ESP_OK)
-                    break;
-                if (total < static_cast<std::size_t>(data_size))
-                    ++rt->output_short_writes;
-            }
-            rt->output_callback_active.store(false);
-            if (result != ESP_OK || total != static_cast<std::size_t>(data_size))
-            {
-                ++rt->output_errors;
-                rt->playback_error.store(true);
-                return ESP_FAIL;
-            }
-            return 0;
         }
 
         void update_duration(MusicRuntime &rt)
@@ -578,7 +124,7 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
                 MusicFormat format{};
                 const MusicFormat probed_format = rt->format.load();
                 format.codec = probed_format.codec;
-                format.sample_rate_hz = info.sample_rate;
+                format.sample_rate_hz = rt->pcm.convert_44100 ? 48000 : info.sample_rate;
                 // Some decoders report 0 here for VBR/elementary streams. Preserve
                 // the value obtained by the BSP's source probe in that case.
                 format.bitrate_bps = info.bitrate > 0 ? info.bitrate : probed_format.bitrate_bps;
@@ -675,9 +221,31 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
                 set_state(rt, MusicState::error, output_result);
                 return output_result;
             }
+            rt.pcm.enabled.store(false);
+            if (command.buffered_output)
+            {
+                const auto &source = command.probe.format;
+                ESP_LOGI(kTag, "source=%ld Hz %u ch %u bit, %ld bps",
+                         long(source.sample_rate_hz), unsigned(source.channels),
+                         unsigned(source.bits_per_sample), long(source.bitrate_bps));
+                const auto status = prepare_pcm(rt);
+                if (status != ESP_OK)
+                {
+                    (void)rt.board->setSpeakerEnabled(false);
+                    set_state(rt, MusicState::error, status);
+                    return status;
+                }
+                start_writer(rt);
+            }
+#if CONFIG_T_PANEL_P4_MUSIC_MP3_INTERNAL_RAM
+            music_memory::prepare_track(command.buffered_output && command.has_probe &&
+                                        command.probe.format.codec == MusicCodec::mp3);
+#endif
             const esp_gmf_err_t run_result = esp_audio_simple_player_run(rt.player, uri, nullptr);
             if (run_result != ESP_GMF_ERR_OK)
             {
+                rt.playback_done.store(true);
+                park_writer(rt, true);
                 (void)rt.board->setSpeakerEnabled(false);
                 rt.playback_error.store(true);
                 set_state(rt, MusicState::error, ESP_FAIL);
@@ -686,7 +254,8 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
             rt.playing.store(true);
             rt.paused.store(false);
             set_state(rt, MusicState::playing);
-            rt.last_output_us.store(esp_timer_get_time());
+            if (!command.buffered_output)
+                rt.last_output_us.store(esp_timer_get_time());
             return ESP_OK;
         }
 
@@ -705,6 +274,7 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
             if (probe_file(command.path, probe) != ESP_OK)
                 return false;
             command.type = CommandType::play;
+            command.buffered_output = rt.pcm.enabled.load();
             command.has_probe = true;
             command.probe = probe;
             return true;
@@ -732,6 +302,7 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
                 vTaskDelay(1);
             if (rt.output_callback_active.load())
                 return ESP_ERR_TIMEOUT;
+            park_writer(rt, true);
             rt.paused.store(false);
             rt.playing.store(false);
             const esp_err_t drain_result = rt.board->drainAudio();
@@ -742,7 +313,7 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
 
         esp_err_t seek_pipeline(MusicRuntime &rt, std::uint32_t position_ms)
         {
-            if (rt.player == nullptr || !rt.playing.load())
+            if (rt.player == nullptr || !rt.playing.load() || rt.playback_done.load())
                 return ESP_ERR_INVALID_STATE;
             const std::uint32_t duration = rt.duration_ms.load();
             if (duration == 0U)
@@ -778,12 +349,20 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
             const esp_gmf_err_t result = esp_gmf_pipeline_seek(pipeline, offset);
             if (result == ESP_GMF_ERR_OK)
             {
+                park_writer(rt, true);
+                rt.pcm.position_base = position_ms;
+                rt.pcm.converter = {};
                 rt.position_ms.store(position_ms);
                 rt.last_output_us.store(esp_timer_get_time());
                 if (resume_after_seek)
                 {
+                    start_writer(rt);
                     if (esp_audio_simple_player_resume(rt.player) != ESP_GMF_ERR_OK)
+                    {
+                        park_writer(rt, false);
+                        set_state(rt, MusicState::paused);
                         return ESP_ERR_INVALID_STATE;
+                    }
                     rt.paused.store(false);
                 }
                 return ESP_OK;
@@ -829,6 +408,7 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
                                          : ESP_FAIL;
                             if (result == ESP_OK)
                             {
+                                park_writer(rt, false);
                                 result = rt.board->drainAudio();
                                 const esp_err_t pa_result = rt.board->setSpeakerEnabled(false);
                                 if (result == ESP_OK)
@@ -846,11 +426,17 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
                                          ? rt.board->setAudioOutputEnabled(true)
                                          : ESP_OK;
                             if (result == ESP_OK)
-                                result = esp_audio_simple_player_resume(rt.player) == ESP_GMF_ERR_OK
-                                             ? ESP_OK
-                                             : ESP_FAIL;
+                            {
+                                start_writer(rt);
+                                if (!rt.playback_done.load() &&
+                                    esp_audio_simple_player_resume(rt.player) != ESP_GMF_ERR_OK)
+                                    result = ESP_FAIL;
+                            }
                             if (result != ESP_OK)
+                            {
+                                park_writer(rt, false);
                                 (void)rt.board->setSpeakerEnabled(false);
+                            }
 
                             if (result == ESP_OK)
                             {
@@ -880,6 +466,13 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
                 {
                     if (rt.playback_done.load())
                     {
+                        if (rt.pcm.enabled.load() && !rt.playback_error.load())
+                        {
+                            if (rt.paused.load() || xStreamBufferBytesAvailable(rt.pcm.fifo) != 0)
+                                continue;
+                            // The last block may already have left the FIFO and still be in writeAudio.
+                            park_writer(rt, false);
+                        }
                         esp_err_t playback_error =
                             rt.playback_error.load()
                                 ? (rt.last_error.load() == ESP_OK ? ESP_FAIL : rt.last_error.load())
@@ -928,14 +521,18 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
                             set_state(rt, MusicState::error, ESP_ERR_TIMEOUT);
                             continue;
                         }
-                        if (!rt.paused.load() && now > last_tick_us)
+#if CONFIG_T_PANEL_P4_MUSIC_DIAGNOSTICS
+                        music_profile::report_pcm(rt, now);
+#endif
+                        if (!rt.pcm.enabled.load() && !rt.paused.load() && now > last_tick_us)
                             rt.position_ms.fetch_add(
                                 static_cast<std::uint32_t>((now - last_tick_us) / 1000LL));
                         last_tick_us = now;
                     }
                 }
-                rt.stack_high_watermark_words.store(
-                    static_cast<std::uint32_t>(uxTaskGetStackHighWaterMark(nullptr)));
+                if (!rt.stack_high_watermark_words.load() || !active)
+                    rt.stack_high_watermark_words.store(
+                        static_cast<std::uint32_t>(uxTaskGetStackHighWaterMark(nullptr)));
             }
             rt.task_exited.store(true);
             vTaskDeleteWithCaps(nullptr);
@@ -978,10 +575,15 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
             esp_asp_cfg_t config{};
             config.out.cb = player_output_cb;
             config.out.user_ctx = out;
-            config.task_prio = 8;
+            config.prev = configure_music_rate;
+            config.prev_ctx = out;
+            // Let the decoder refill the FIFO before the PCM writer runs.
+            config.task_prio = 10;
             config.task_stack = 16 * 1024;
             config.task_core = 1;
-            config.task_stack_in_ext = true;
+            // The decoder is CPU bound for difficult MP3s. An internal stack
+            // avoids PSRAM stack/cache contention with the LCD and SD path.
+            config.task_stack_in_ext = false;
             if (esp_audio_simple_player_new(&config, &out->player) != ESP_GMF_ERR_OK)
             {
                 vQueueDelete(out->commands);
@@ -1008,7 +610,7 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
                 return ESP_FAIL;
             }
             out->task_exited.store(false);
-            if (xTaskCreatePinnedToCoreWithCaps(playback_task, "p4_music", 8192, out, 10,
+            if (xTaskCreatePinnedToCoreWithCaps(playback_task, "p4_music", 8192, out, 7,
                                                 &out->task, tskNO_AFFINITY,
                                                 MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS)
             {
@@ -1029,7 +631,8 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
 
         esp_err_t submit_command(MusicRuntime &rt, CommandType type, const char *path,
                                  std::uint32_t timeout_ms, std::uint32_t position_ms = 0U,
-                                 const MusicProbe *probe = nullptr, bool difference_mono = false)
+                                 const MusicProbe *probe = nullptr, bool difference_mono = false,
+                                 bool buffered_output = false)
         {
             if (rt.task == nullptr || rt.commands == nullptr || rt.command_mutex == nullptr)
                 return ESP_ERR_INVALID_STATE;
@@ -1042,6 +645,7 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
             command.type = type;
             command.position_ms = position_ms;
             command.difference_mono = difference_mono;
+            command.buffered_output = buffered_output;
             command.sequence = rt.next_sequence.fetch_add(1U) + 1U;
             if (path != nullptr)
             {
@@ -1101,207 +705,6 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
         return music_runtime_;
     }
 
-    namespace
-    {
-        void append_utf8(std::string &output, std::uint32_t codepoint)
-        {
-            if (codepoint <= 0x7FU)
-                output.push_back(static_cast<char>(codepoint));
-            else if (codepoint <= 0x7FFU)
-            {
-                output.push_back(static_cast<char>(0xC0U | (codepoint >> 6U)));
-                output.push_back(static_cast<char>(0x80U | (codepoint & 0x3FU)));
-            }
-            else if (codepoint <= 0xFFFFU)
-            {
-                output.push_back(static_cast<char>(0xE0U | (codepoint >> 12U)));
-                output.push_back(static_cast<char>(0x80U | ((codepoint >> 6U) & 0x3FU)));
-                output.push_back(static_cast<char>(0x80U | (codepoint & 0x3FU)));
-            }
-            else if (codepoint <= 0x10FFFFU)
-            {
-                output.push_back(static_cast<char>(0xF0U | (codepoint >> 18U)));
-                output.push_back(static_cast<char>(0x80U | ((codepoint >> 12U) & 0x3FU)));
-                output.push_back(static_cast<char>(0x80U | ((codepoint >> 6U) & 0x3FU)));
-                output.push_back(static_cast<char>(0x80U | (codepoint & 0x3FU)));
-            }
-        }
-
-        std::size_t skip_id3_string(const std::uint8_t *data, std::size_t size, std::size_t cursor,
-                                    std::uint8_t encoding)
-        {
-            if (encoding == 1U || encoding == 2U)
-            {
-                while (cursor + 1U < size)
-                {
-                    if (data[cursor] == 0U && data[cursor + 1U] == 0U)
-                        return cursor + 2U;
-                    cursor += 2U;
-                }
-                return size;
-            }
-            while (cursor < size && data[cursor] != 0U)
-                ++cursor;
-            return cursor < size ? cursor + 1U : size;
-        }
-
-        std::string decode_id3_string(const std::uint8_t *data, std::size_t size,
-                                      std::uint8_t encoding)
-        {
-            std::string output;
-            if (data == nullptr || size == 0U)
-                return output;
-            if (encoding == 3U)
-            {
-                while (size > 0U && data[size - 1U] == 0U)
-                    --size;
-                output.assign(reinterpret_cast<const char *>(data), size);
-                return output;
-            }
-            if (encoding == 0U)
-            {
-                for (std::size_t index = 0; index < size && data[index] != 0U; ++index)
-                    append_utf8(output, data[index]);
-                return output;
-            }
-
-            bool little_endian = false;
-            std::size_t cursor = 0U;
-            if (encoding == 1U && size >= 2U)
-            {
-                if (data[0] == 0xFFU && data[1] == 0xFEU)
-                    little_endian = true;
-                else if (data[0] != 0xFEU || data[1] != 0xFFU)
-                    little_endian = true;
-                else
-                    little_endian = false;
-                if ((data[0] == 0xFFU && data[1] == 0xFEU) ||
-                    (data[0] == 0xFEU && data[1] == 0xFFU))
-                    cursor = 2U;
-            }
-            while (cursor + 1U < size)
-            {
-                const std::uint16_t first =
-                    little_endian
-                        ? static_cast<std::uint16_t>(data[cursor] | data[cursor + 1U] << 8U)
-                        : static_cast<std::uint16_t>(data[cursor] << 8U | data[cursor + 1U]);
-                cursor += 2U;
-                if (first == 0U)
-                    break;
-                std::uint32_t codepoint = first;
-                if (first >= 0xD800U && first <= 0xDBFFU && cursor + 1U < size)
-                {
-                    const std::uint16_t second =
-                        little_endian
-                            ? static_cast<std::uint16_t>(data[cursor] | data[cursor + 1U] << 8U)
-                            : static_cast<std::uint16_t>(data[cursor] << 8U | data[cursor + 1U]);
-                    if (second >= 0xDC00U && second <= 0xDFFFU)
-                    {
-                        cursor += 2U;
-                        codepoint = 0x10000U +
-                                    ((static_cast<std::uint32_t>(first) - 0xD800U) << 10U) +
-                                    (static_cast<std::uint32_t>(second) - 0xDC00U);
-                    }
-                }
-                append_utf8(output, codepoint);
-            }
-            return output;
-        }
-    } // namespace
-
-    esp_err_t read_id3_metadata(const char *path, std::vector<std::uint8_t> *cover,
-                                std::string *lyrics)
-    {
-        if (path == nullptr || (cover == nullptr && lyrics == nullptr))
-            return ESP_ERR_INVALID_ARG;
-        FILE *file = std::fopen(path, "rb");
-        if (file == nullptr)
-            return ESP_ERR_NOT_FOUND;
-        std::uint8_t header[10]{};
-        if (std::fread(header, 1, sizeof(header), file) != sizeof(header) ||
-            std::memcmp(header, "ID3", 3) != 0 || header[3] < 3 || header[3] > 4)
-        {
-            std::fclose(file);
-            return ESP_ERR_NOT_FOUND;
-        }
-        const std::uint32_t total = (std::uint32_t(header[6] & 0x7f) << 21) |
-                                    (std::uint32_t(header[7] & 0x7f) << 14) |
-                                    (std::uint32_t(header[8] & 0x7f) << 7) | (header[9] & 0x7fU);
-        if (total == 0U || total > kMaxId3Bytes)
-        {
-            std::fclose(file);
-            return ESP_ERR_NOT_SUPPORTED;
-        }
-        std::vector<std::uint8_t> tag(total);
-        const std::size_t read = std::fread(tag.data(), 1, tag.size(), file);
-
-        std::fclose(file);
-        if (read != tag.size())
-            return ESP_ERR_INVALID_SIZE;
-
-        bool found = false;
-        std::size_t first_frame = 0U;
-        if ((header[5] & 0x40U) != 0U && tag.size() >= 4U)
-        {
-            const std::uint32_t extended_size =
-                header[3] == 4U ? read_syncsafe32(tag.data()) : read_be32(tag.data());
-            first_frame = header[3] == 4U ? extended_size : 4U + extended_size;
-            if (first_frame > tag.size())
-                return ESP_ERR_INVALID_SIZE;
-        }
-        for (std::size_t offset = first_frame; offset + 10U <= tag.size();)
-        {
-            const std::uint32_t size =
-                header[3] == 4
-                    ? (std::uint32_t(tag[offset + 4] & 0x7f) << 21) |
-                          (std::uint32_t(tag[offset + 5] & 0x7f) << 14) |
-                          (std::uint32_t(tag[offset + 6] & 0x7f) << 7) | (tag[offset + 7] & 0x7f)
-                    : (std::uint32_t(tag[offset + 4]) << 24) |
-                          (std::uint32_t(tag[offset + 5]) << 16) |
-                          (std::uint32_t(tag[offset + 6]) << 8) | tag[offset + 7];
-            if (size == 0U || offset + 10U + size > tag.size())
-                break;
-            const std::uint8_t *data = tag.data() + offset + 10U;
-            if (cover != nullptr && std::memcmp(tag.data() + offset, "APIC", 4) == 0 && size > 4U)
-            {
-                const std::uint8_t encoding = data[0];
-                std::size_t cursor = 1U;
-                while (cursor < size && data[cursor] != 0U)
-                    ++cursor;
-                if (cursor < size)
-                {
-                    cursor += 1U;
-                    if (cursor + 1U < size)
-                    {
-                        cursor += 1U;
-                        cursor = skip_id3_string(data, size, cursor, encoding);
-                        if (cursor < size)
-                            cover->assign(data + cursor, data + size);
-                    }
-                }
-                found = !cover->empty() || found;
-            }
-            else if (lyrics != nullptr && std::memcmp(tag.data() + offset, "USLT", 4) == 0 &&
-                     size > 5U)
-            {
-                const std::uint8_t encoding = data[0];
-                std::size_t cursor = skip_id3_string(data, size, 4U, encoding);
-                if (cursor < size)
-                {
-                    *lyrics = decode_id3_string(data + cursor, size - cursor, encoding);
-                    found = !lyrics->empty() || found;
-                }
-            }
-            offset += 10U + size;
-        }
-        return found ? ESP_OK : ESP_ERR_NOT_FOUND;
-    }
-
-    esp_err_t Board::probeMusicFile(const char *path, MusicProbe &probe) const
-    {
-        return probe_file(path, probe);
-    }
-
     esp_err_t Board::playMusicFile(const char *path)
     {
         return playMusicFile(path, MusicPlaybackConfig{});
@@ -1311,7 +714,7 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
     {
         if (path == nullptr || !isAudioInitialized())
             return ESP_ERR_INVALID_STATE;
-        if (config.difference_mono)
+        if (config.difference_mono || config.buffered_output)
         {
             // The output callback receives the pipeline's converted PCM.
 #if !CONFIG_ESP_AUDIO_SIMPLE_PLAYER_CH_CVT_EN || CONFIG_AUDIO_SIMPLE_PLAYER_CH_CVT_DEST != 2 || \
@@ -1376,7 +779,7 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
         if (result != ESP_OK)
             return result;
         return submit_command(*rt, CommandType::play, path, kPlayCommandTimeoutMs, 0U, &probe,
-                              config.difference_mono);
+                              config.difference_mono, config.buffered_output);
     }
 
     esp_err_t Board::pauseMusic(bool paused)
@@ -1429,8 +832,8 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
         }
         if (rt->player != nullptr)
             (void)esp_audio_simple_player_destroy(rt->player);
-        if (rt->task != nullptr)
-            rt->task = nullptr;
+        destroy_writer(*rt);
+        rt->task = nullptr;
         if (rt->commands != nullptr)
             vQueueDelete(rt->commands);
         if (rt->command_mutex != nullptr)
@@ -1601,26 +1004,6 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
         std::memcpy(path, music_runtime_->path, sizeof(path));
         portEXIT_CRITICAL(const_cast<portMUX_TYPE *>(&music_runtime_->lock));
         return read_id3_metadata(path, nullptr, &lyrics);
-    }
-
-    esp_err_t Board::getMusicCover(const char *path, std::vector<std::uint8_t> &cover) const
-    {
-        cover.clear();
-        return path == nullptr ? ESP_ERR_INVALID_ARG : read_id3_metadata(path, &cover, nullptr);
-    }
-
-    esp_err_t Board::getMusicLyrics(const char *path, std::string &lyrics) const
-    {
-        lyrics.clear();
-        return path == nullptr ? ESP_ERR_INVALID_ARG : read_id3_metadata(path, nullptr, &lyrics);
-    }
-
-    esp_err_t Board::getMusicMetadata(const char *path, std::vector<std::uint8_t> &cover,
-                                      std::string &lyrics) const
-    {
-        cover.clear();
-        lyrics.clear();
-        return path == nullptr ? ESP_ERR_INVALID_ARG : read_id3_metadata(path, &cover, &lyrics);
     }
 
 } // namespace bsp::T_PANEL_P4_BSP_NAMESPACE

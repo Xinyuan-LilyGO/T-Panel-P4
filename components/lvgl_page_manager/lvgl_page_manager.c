@@ -46,7 +46,11 @@ static const char *LV_PM_TAG = "lv_page_mgr";
 #endif
 
 #ifndef LV_PM_TASK_STACK_SIZE
-#define LV_PM_TASK_STACK_SIZE (10 * 1024)
+// Page transitions can delete a large LVGL object tree and load the next
+// screen in the same handler call.  The recorder page has dozens of waveform
+// and list objects, so the default 10 KiB stack is insufficient on ESP32-P4
+// and trips the FreeRTOS stack protector during a return to Home.
+#define LV_PM_TASK_STACK_SIZE (32 * 1024)
 #endif
 
 #ifndef LV_PM_TASK_PRIORITY
@@ -531,8 +535,8 @@ static void menu_app_ui_init(void)
     lv_style_set_border_width(&screen_style, 0);
     lv_style_set_pad_all(&screen_style, 0);
     lv_style_set_opa(&screen_style, LV_OPA_COVER);
-    lv_style_set_bg_color(&screen_style, lv_color_hex(LV_COLOR_THEME_BLACK));
-    lv_style_set_text_color(&screen_style, lv_color_hex(LV_COLOR_THEME_WHITE));
+    lv_style_set_bg_color(&screen_style, lv_color_black());
+    lv_style_set_text_color(&screen_style, lv_color_white());
 
     current_page = &page_list[PAGE_START];
     last_page = &page_list[PAGE_START];

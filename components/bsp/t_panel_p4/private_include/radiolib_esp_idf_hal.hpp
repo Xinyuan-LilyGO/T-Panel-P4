@@ -7,6 +7,7 @@
 
 #include <driver/gpio.h>
 #include <driver/spi_master.h>
+#include <esp_attr.h>
 #include <esp_err.h>
 #include <RadioLib.h>
 
@@ -43,9 +44,10 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE::detail
         void spiEnd() override;
 
         [[nodiscard]] esp_err_t lastError() const noexcept;
+        [[nodiscard]] bool interruptAttached() const noexcept { return interrupt_gpio_ != GPIO_NUM_NC; }
 
       private:
-        static void gpioIsr(void *argument);
+        static void IRAM_ATTR gpioIsr(void *argument);
         void recordError(esp_err_t error) noexcept;
         [[nodiscard]] bool timedOut(std::uint64_t start_us,
                                     RadioLibTime_t timeout_us) const noexcept;

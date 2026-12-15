@@ -435,6 +435,11 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
 
     esp_err_t Board::initialize()
     {
+        return initialize(AudioConfig{});
+    }
+
+    esp_err_t Board::initialize(const AudioConfig &audio_config)
+    {
         initialization_result_count_ = 0;
         esp_err_t first_error = ESP_OK;
         const auto record_result = [&](const char *name, esp_err_t error) {
@@ -453,38 +458,19 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
         // must not prevent the remaining devices from reporting their own errors.
         record_result("Power", isPowerInitialized() ? ESP_OK : initializePower());
 
-        struct Step
-        {
-            const char *name;
-            bool ready;
-            esp_err_t (Board::*initialize)();
-        };
-        const Step steps[]{
-            {"Display", isDisplayInitialized(), &Board::initializeDisplay},
-            {"Touch", isTouchInitialized(), &Board::initializeTouch},
-            {"SdCard", isSdCardInitialized(), &Board::initializeSdCard},
-            {"Audio", isAudioInitialized(), &Board::initializeAudio},
-            {"Camera", isCameraInitialized(), &Board::initializeCamera},
+        record_result("Display", isDisplayInitialized() ? ESP_OK : initializeDisplay());
+        record_result("Touch", isTouchInitialized() ? ESP_OK : initializeTouch());
+        record_result("SdCard", isSdCardInitialized() ? ESP_OK : initializeSdCard());
+        record_result("Audio", isAudioInitialized() ? ESP_OK : initializeAudio(audio_config));
+        record_result("Camera", isCameraInitialized() ? ESP_OK : initializeCamera());
 #if !T_PANEL_P4_BSP_IS_RECT
-            {"Lora", isLoraInitialized(), &Board::initializeLora},
-            {"ESP32-C5", isEsp32c5Initialized(), &Board::initializeEsp32c5},
+        record_result("Lora", isLoraInitialized() ? ESP_OK : initializeLora());
+        record_result("ESP32-C5", isEsp32c5Initialized() ? ESP_OK : initializeEsp32c5());
 #else
-            {"QMI8658C", isQmi8658cInitialized(), &Board::initializeQmi8658c},
-            {"QMC6309", isQmc6309Initialized(), &Board::initializeQmc6309},
-            {"Motor", isMotorInitialized(), &Board::initializeMotor},
+        record_result("QMI8658C", isQmi8658cInitialized() ? ESP_OK : initializeQmi8658c());
+        record_result("QMC6309", isQmc6309Initialized() ? ESP_OK : initializeQmc6309());
+        record_result("Motor", isMotorInitialized() ? ESP_OK : initializeMotor());
 #endif
-        };
-        const std::size_t step_count = sizeof(steps) / sizeof(steps[0]);
-        for (std::size_t index = 0; index < step_count; ++index)
-        {
-            if (steps[index].ready)
-            {
-                record_result(steps[index].name, ESP_OK);
-                continue;
-            }
-            const esp_err_t error = (this->*steps[index].initialize)();
-            record_result(steps[index].name, error);
-        }
 
         if (first_error == ESP_OK)
             ESP_LOGI(kTag, "All board peripherals initialized");

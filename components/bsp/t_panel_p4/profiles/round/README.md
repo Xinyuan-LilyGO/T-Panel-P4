@@ -379,8 +379,8 @@ to preserve multi-sector SD writes. These compile-time FIFO defaults do not
 override values saved in an existing sdkconfig.
 `deinitializeUsbMsc()` stops TinyUSB, removes the MSC storage, and releases the
 staging buffer and any SD card it initialized. A caller-owned raw card is kept.
-See [shared BSP USB MSC notes](../../README.md#usb-msc-与-sd-卡写入优化) for diagnostics
-and the measured optimization procedure. Calling `deinitializeSdCard()` while USB MSC is active
+See [shared BSP USB MSC notes](../../README.md#sd-card-and-usb-msc) for diagnostics
+and [USB MSC measurements](../../../../../main/examples/usb_msc/README.md). Calling `deinitializeSdCard()` while USB MSC is active
 returns `ESP_ERR_INVALID_STATE` to prevent disconnecting live block storage.
 When TinyUSB MSC is disabled in sdkconfig, `initializeUsbMsc()` returns
 `ESP_ERR_NOT_SUPPORTED` and the MSC implementation is compiled out.

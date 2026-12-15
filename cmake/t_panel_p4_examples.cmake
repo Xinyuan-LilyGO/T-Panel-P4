@@ -1,0 +1,30 @@
+# Also used by build.ps1 in script mode, where CONFIGURE_DEPENDS is unavailable.
+if(CMAKE_SCRIPT_MODE_FILE STREQUAL CMAKE_CURRENT_LIST_FILE)
+    cmake_minimum_required(VERSION 3.16)
+endif()
+
+set(T_PANEL_P4_EXAMPLE_PATTERN "^[a-z0-9][a-z0-9_-]*(/[a-z0-9][a-z0-9_-]*)*$")
+get_filename_component(_examples_root "${CMAKE_CURRENT_LIST_DIR}/../main/examples" ABSOLUTE)
+set(_watch_examples "")
+if(NOT CMAKE_SCRIPT_MODE_FILE)
+    set(_watch_examples CONFIGURE_DEPENDS)
+endif()
+file(GLOB_RECURSE _example_files RELATIVE "${_examples_root}"
+    ${_watch_examples} "${_examples_root}/CMakeLists.txt")
+
+set(T_PANEL_P4_EXAMPLES "")
+foreach(_file IN LISTS _example_files)
+    get_filename_component(_dir "${_file}" DIRECTORY)
+    if(_dir MATCHES "${T_PANEL_P4_EXAMPLE_PATTERN}" AND NOT _dir MATCHES "(^|/)host_tests(/|$)")
+        list(APPEND T_PANEL_P4_EXAMPLES "${_dir}")
+    endif()
+endforeach()
+if("${T_PANEL_P4_EXAMPLES}" STREQUAL "")
+    message(FATAL_ERROR "No firmware examples found under ${_examples_root}")
+endif()
+list(SORT T_PANEL_P4_EXAMPLES)
+
+if(CMAKE_SCRIPT_MODE_FILE STREQUAL CMAKE_CURRENT_LIST_FILE)
+    list(JOIN T_PANEL_P4_EXAMPLES "\n" _listing)
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E echo "${_listing}")
+endif()

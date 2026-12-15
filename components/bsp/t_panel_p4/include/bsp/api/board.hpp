@@ -118,6 +118,14 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
     // ========================================================================
     // 1.3 电源配置与事件：AXP517；src/power.cpp
     // ========================================================================
+    enum class PowerVbusDischargeCurrent : std::uint8_t
+    {
+        ma20 = 0,
+        ma10 = 1,
+        ma1 = 2,
+        ua50 = 3,
+    };
+
     struct PowerConfig
     {
         bool enable_adc{true};
@@ -127,7 +135,7 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
         std::uint32_t interrupt_mask{0xFFFFFFFFU};
         // Single-cell Li-ion defaults, shared by all hardware versions.
         std::uint16_t input_current_limit_ma{1500};
-        std::uint16_t input_voltage_limit_mv{4600};
+        std::uint16_t input_voltage_limit_mv{4700};
         std::uint16_t minimum_system_voltage_mv{3500};
         std::uint16_t charge_voltage_mv{4200};
         std::uint16_t charge_current_ma{512};
@@ -145,6 +153,17 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
             pdl::charge::Axp517ChargeLedMode::type_a};
         pdl::charge::Axp517ChargeLedCfgState charge_led_cfg_state{
             pdl::charge::Axp517ChargeLedCfgState::high_impedance};
+        bool enable_buck{true};
+        bool enable_boost{false};
+        bool force_vbus_discharge{false};
+        bool discharge_vbus_on_uvlo{true};
+        bool discharge_vsys_when_off{false};
+        PowerVbusDischargeCurrent vbus_discharge_current{PowerVbusDischargeCurrent::ma20};
+        // enable_adc=false overrides the channel mask and disables all ADCs.
+        std::uint8_t adc_channels{pdl::charge::Axp517::adcAll};
+        // SOC levels configure PMIC status/IRQs; application shutdown is separate.
+        std::uint8_t low_battery_warning_percent{15}; // 5..20
+        std::uint8_t low_battery_shutdown_percent{1}; // 0..15, below warning
     };
 
     enum class PowerEventType : std::uint8_t
@@ -358,6 +377,12 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
         // Output (right - left) / 2 on both channels (requires 16-bit stereo PCM).
         // For replaying two microphones with opposite polarity through a mono speaker.
         bool difference_mono{false};
+        // Default from BSP Audio. Can be overridden for individual tracks.
+#if CONFIG_T_PANEL_P4_MUSIC_BUFFERED_OUTPUT
+        bool buffered_output{true};
+#else
+        bool buffered_output{false};
+#endif
     };
 
     enum class MusicState : std::uint8_t
@@ -619,6 +644,7 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
         // later devices from being attempted. The first error is returned for callers
         // that need a summary, while initializationResults() exposes every result.
         [[nodiscard]] esp_err_t initialize();
+        [[nodiscard]] esp_err_t initialize(const AudioConfig &audio_config);
         [[nodiscard]] esp_err_t deinitialize();
         [[nodiscard]] bool isInitialized() const noexcept;
 

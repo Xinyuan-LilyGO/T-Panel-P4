@@ -64,6 +64,21 @@ namespace
         return updateVerifiedBits(ctrl, 0x40, 0x03, muted ? 0x03 : 0x00);
     }
 
+    esp_err_t configureMclkDivider(const audio_codec_ctrl_if_t *ctrl,
+                                   i2s_mclk_multiple_t multiple)
+    {
+        // The bundled ES8389 driver stores cfg.mclk_div but initializes these
+        // registers to 256 unconditionally. Match the actual I2S MCLK/LRCK
+        // ratio (384 by default), preserving the serial-format bits in R0C.
+        const auto divider = static_cast<std::uint16_t>(multiple);
+        esp_err_t error = updateVerifiedBits(ctrl, 0x0c, 0x1f,
+                                             static_cast<std::uint8_t>(divider >> 8U));
+        if (error == ESP_OK)
+            error = updateVerifiedBits(ctrl, 0x0d, 0xff,
+                                       static_cast<std::uint8_t>(divider & 0xffU));
+        return error;
+    }
+
     esp_err_t setCaptureMuted(const audio_codec_ctrl_if_t *ctrl, bool es7210, bool muted)
     {
         if (!es7210)
@@ -118,6 +133,8 @@ namespace
             return ESP_CODEC_DEV_INVALID_ARG;
         auto *control = reinterpret_cast<CodecControl *>(const_cast<audio_codec_ctrl_if_t *>(ctrl));
         const std::uint8_t address = static_cast<std::uint8_t>(reg);
+        if (control->bootstrapping && control->last_error != ESP_OK)
+            return ESP_CODEC_DEV_READ_FAIL;
         const esp_err_t error = i2c_master_transmit_receive(
             control->device, &address, 1, static_cast<std::uint8_t *>(data), 1, 100);
         if (error != ESP_OK)
@@ -137,7 +154,23 @@ namespace
         auto *control = reinterpret_cast<CodecControl *>(const_cast<audio_codec_ctrl_if_t *>(ctrl));
         const std::uint8_t bytes[]{static_cast<std::uint8_t>(reg),
                                    *static_cast<const std::uint8_t *>(data)};
-        const esp_err_t error = i2c_master_transmit(control->device, bytes, sizeof(bytes), 100);
+        // The vendor sequence accumulates errors and continues. Never skip a
+        // failed write and then program later registers on a partial setup.
+        if (control->bootstrapping && control->last_error != ESP_OK)
+            return ESP_CODEC_DEV_WRITE_FAIL;
+        esp_err_t error = i2c_master_transmit(control->device, bytes, sizeof(bytes), 100);
+        if (control->bootstrapping && error == ESP_ERR_INVALID_STATE)
+        {
+            const auto start = esp_timer_get_time();
+            do
+            {
+                vTaskDelay(timeoutTicks(10));
+                error = i2c_master_transmit(control->device, bytes, sizeof(bytes), 100);
+            } while (error == ESP_ERR_INVALID_STATE && esp_timer_get_time() - start < 300000);
+            ESP_LOGW(kTag, "%s retry reg 0x%02x=0x%02x after %ld ms: %s",
+                     control->name, reg, bytes[1],
+                     static_cast<long>((esp_timer_get_time() - start) / 1000), esp_err_to_name(error));
+        }
         if (error != ESP_OK)
         {
             control->last_error = error;
@@ -220,33 +253,6 @@ namespace
         if (error == ESP_OK)
             channel = nullptr;
         return error;
-    }
-
-    esp_err_t prepareCodecRegisters(const audio_codec_ctrl_if_t *ctrl)
-    {
-        // FD/FE live in PVDD and remain readable while the DVDD register bank is
-        // isolated. Test the reset register as well, before the vendor's sequence.
-        for (unsigned attempt = 0; attempt < 5U; ++attempt)
-        {
-            // F3 bit 0 resets the DVDD logic even when a host reset did not
-            // discharge the peripheral rail. Release it before accessing R00.
-            std::uint8_t isolation_reset = 0x01;
-            std::uint8_t isolation = 0x00;
-            std::uint8_t reset = 0x7e;
-            std::uint8_t actual{};
-            if (ctrl->write_reg(ctrl, 0xf3, 1, &isolation_reset, 1) == ESP_CODEC_DEV_OK &&
-                ctrl->write_reg(ctrl, 0xf3, 1, &isolation, 1) == ESP_CODEC_DEV_OK &&
-                ctrl->write_reg(ctrl, 0x00, 1, &reset, 1) == ESP_CODEC_DEV_OK &&
-                ctrl->read_reg(ctrl, 0x00, 1, &actual, 1) == ESP_CODEC_DEV_OK && actual == reset)
-            {
-                ESP_LOGI(kTag, "ES8389 DVDD register bank ready (reset=0x%02x)", actual);
-                return ESP_OK;
-            }
-            ESP_LOGW(kTag, "ES8389 DVDD not ready, attempt %u/5, reset readback=0x%02x",
-                     attempt + 1U, actual);
-            vTaskDelay(timeoutTicks(20));
-        }
-        return ESP_ERR_INVALID_RESPONSE;
     }
 
     bool validMclk(i2s_mclk_multiple_t value) noexcept
@@ -457,6 +463,13 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
         if (error != ESP_OK)
             return error;
 
+        // Audio control depends on the board power path.  Standard/Round
+        // boards also route the speaker-enable signal through XL9555, which
+        // is created by initializePower().  Keep this dependency inside the
+        // public audio initializer so callers do not have to reproduce the
+        // board-specific startup sequence.
+        ESP_RETURN_ON_ERROR(initializePower(), kTag, "initialize audio power failed");
+
         // A prior partial cleanup must not leak channels into a new attempt.
         ESP_RETURN_ON_ERROR(deinitializeAudio(), kTag, "clean up previous audio state failed");
         const auto fail = [this](esp_err_t cause)
@@ -543,19 +556,22 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
         if (error != ESP_OK)
             return fail(error);
 
-        // es8389_codec_new() writes registers immediately, before
-        // esp_codec_dev_open() normally starts I2S. Supply MCLK/BCLK/LRCK during
-        // that sequence too, including when a warm codec retains its clock setup.
+        // Supply clocks during ES8389 setup. Leave both active channels running
+        // until esp_codec_dev_open() stops them to configure the sample format.
         error = i2s_channel_enable(audio_tx_);
+        if (error == ESP_OK && audio_rx_ != nullptr)
+            error = i2s_channel_enable(audio_rx_);
         if (error != ESP_OK)
             return fail(error);
-        audio_tx_enabled_ = true;
         vTaskDelay(timeoutTicks(100));
-        ESP_LOGI(kTag, "I2S TX started before ES8389 register initialization: MCLK GPIO%d, %lu Hz",
+        ESP_LOGI(kTag, "I2S %s started before ES8389 register initialization: MCLK GPIO%d, %lu Hz",
+                 audio_rx_ != nullptr ? "TX/RX" : "TX",
                  static_cast<int>(pins::i2sMasterClock),
                  static_cast<unsigned long>(config.sample_rate_hz) *
                      static_cast<unsigned long>(config.mclk_multiple));
 
+        auto *output_control =
+            reinterpret_cast<CodecControl *>(const_cast<audio_codec_ctrl_if_t *>(audio_ctrl_if_));
         std::uint8_t chip_id_high{};
         std::uint8_t chip_id_low{};
         int codec_result = audio_ctrl_if_->read_reg(audio_ctrl_if_, 0xfd, 1, &chip_id_high, 1);
@@ -565,14 +581,11 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
         {
             ESP_LOGE(kTag, "ES8389 chip-ID read failed with I2S clocks running: codec error %d",
                      codec_result);
-            return fail(ESP_FAIL);
+            return fail(output_control->last_error != ESP_OK ? output_control->last_error : ESP_FAIL);
         }
         ESP_LOGI(kTag, "ES8389 chip-ID registers: FD=0x%02x FE=0x%02x", chip_id_high, chip_id_low);
         if (chip_id_high != 0x83 || chip_id_low != 0x89)
             return fail(ESP_ERR_INVALID_RESPONSE);
-        error = prepareCodecRegisters(audio_ctrl_if_);
-        if (error != ESP_OK)
-            return fail(error);
 
         es8389_codec_cfg_t es_cfg{};
         es_cfg.ctrl_if = audio_ctrl_if_;
@@ -583,12 +596,10 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
         es_cfg.use_mclk = true;
         es_cfg.no_dac_ref = !es8389_capture || config.no_dac_reference;
         es_cfg.mclk_div = static_cast<std::uint16_t>(config.mclk_multiple);
-        auto *output_control =
-            reinterpret_cast<CodecControl *>(const_cast<audio_codec_ctrl_if_t *>(audio_ctrl_if_));
-        output_control->last_error = ESP_OK;
+        // Let the driver perform F3=00, R00=7E, F3=38 once. An extra F3=01
+        // before this sequence can leave the codec unresponsive on I2C.
         audio_codec_if_ = es8389_codec_new(&es_cfg);
-        reinterpret_cast<CodecControl *>(const_cast<audio_codec_ctrl_if_t *>(audio_ctrl_if_))
-            ->bootstrapping = false;
+        output_control->bootstrapping = false;
         if (audio_codec_if_ == nullptr || output_control->last_error != ESP_OK)
         {
             ESP_LOGE(kTag, "ES8389 register initialization failed with I2S clocks running");
@@ -625,14 +636,6 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
                                                                 : ESP_FAIL);
         }
 
-        // Return TX to READY before the codec data interface reconfigures and
-        // enables the channels in esp_codec_dev_open(). Keep teardown ownership
-        // in the BSP until this bootstrap channel has actually stopped.
-        error = i2s_channel_disable(audio_tx_);
-        if (error != ESP_OK)
-            return fail(error);
-        audio_tx_enabled_ = false;
-
         esp_codec_dev_cfg_t dev_cfg{};
         dev_cfg.dev_type = es8389_capture ? ESP_CODEC_DEV_TYPE_IN_OUT : ESP_CODEC_DEV_TYPE_OUT;
         dev_cfg.codec_if = audio_codec_if_;
@@ -650,6 +653,9 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
         sample.bits_per_sample = static_cast<std::uint8_t>(config.word_length);
         sample.mclk_multiple = static_cast<int>(config.mclk_multiple);
         error = esp_codec_dev_open(audio_codec_, &sample);
+        if (error != ESP_OK)
+            return fail(error);
+        error = configureMclkDivider(audio_ctrl_if_, config.mclk_multiple);
         if (error != ESP_OK)
             return fail(error);
         if (audio_input_codec_if_ != nullptr)

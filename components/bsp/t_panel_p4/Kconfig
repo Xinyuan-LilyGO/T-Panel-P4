@@ -3,6 +3,74 @@
 # define the make-style macro consumed by that component.
 ESP_IDF_VERSION = 5.5
 
+menu "T-Panel-P4 BSP Audio"
+    config T_PANEL_P4_MUSIC_BUFFERED_OUTPUT
+        bool "Use buffered music output by default"
+        depends on SPIRAM && FREERTOS_TASK_CREATE_ALLOW_EXT_MEM
+        default n
+        help
+            Decouple GMF decoding from I2S writes with a PSRAM PCM FIFO.
+            MusicPlaybackConfig::buffered_output can override this per track.
+            Requires stereo PCM16 output.
+
+    config T_PANEL_P4_MUSIC_PCM_FIFO_SIZE
+        int "Music PCM FIFO size (bytes)"
+        range 16384 262144
+        default 65536
+        help
+            Rounded down to a whole 4-byte stereo frame.
+
+    config T_PANEL_P4_MUSIC_PREFILL_MS
+        int "Music PCM prefill (milliseconds)"
+        range 25 1000
+        default 200
+        help
+            Limited to the FIFO capacity minus 8 KiB for decoder writes.
+
+    config T_PANEL_P4_MUSIC_FILE_CACHE_SIZE
+        int "Music file cache size (bytes)"
+        range 0 262144
+        default 0
+        help
+            GMF file reader cache in PSRAM. Values up to 512 disable caching.
+
+    config T_PANEL_P4_MUSIC_MP3_INTERNAL_RAM
+        bool "Place MP3 decoder workspaces in internal RAM"
+        depends on AUDIO_DECODER_MP3_SUPPORT && SPIRAM
+        default n
+        help
+            Prefer internal DMA-capable SRAM for MP3 decoder state, with PSRAM
+            fallback when the configured DMA headroom is unavailable.
+
+    config T_PANEL_P4_MUSIC_DMA_HEADROOM
+        int "Minimum free internal DMA memory before MP3 allocations (bytes)"
+        depends on T_PANEL_P4_MUSIC_MP3_INTERNAL_RAM
+        range 0 262144
+        default 32768
+
+    config T_PANEL_P4_MUSIC_MP3_IRAM
+        bool "Place MP3 synthesis functions in IRAM"
+        depends on AUDIO_DECODER_MP3_SUPPORT
+        default n
+        help
+            Move the hot MP3 synthesis and transform functions from flash to
+            internal instruction RAM.
+
+    config T_PANEL_P4_MUSIC_FAST_RESAMPLE
+        bool "Use lightweight 44.1 kHz to 48 kHz conversion"
+        depends on ESP_AUDIO_SIMPLE_PLAYER_RESAMPLE_EN && AUDIO_SIMPLE_PLAYER_RESAMPLE_DEST_RATE = 48000
+        default n
+        help
+            Use linear interpolation for buffered 44.1 kHz MP3 playback.
+            Other sample rates and direct output use GMF.
+
+    config T_PANEL_P4_MUSIC_DIAGNOSTICS
+        bool "Log music pipeline diagnostics"
+        default n
+        help
+            Report file read, decoder, FIFO and PCM production statistics.
+endmenu
+
 menu "T-Panel-P4 BSP USB MSC"
     depends on TINYUSB_MSC_ENABLED
 

@@ -383,20 +383,12 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
             usb_msc_owns_sd_card_ = true;
         }
 
-        ESP_LOGI(kTag, "MSC DMA heap before staging: free=%u largest=%u",
+        ESP_LOGI(kTag, "MSC DMA heap before storage: free=%u largest=%u",
                  static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL)),
                  static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL)));
-        esp_err_t error = ::bsp::detail::initializeUsbMscIo(sd_card_);
-        if (error != ESP_OK)
-        {
-            (void)deinitializeUsbMsc();
-            return error;
-        }
-        usb_msc_io_initialized_ = true;
-
         tinyusb_msc_driver_config_t driver_config{};
         driver_config.callback = onStorageEvent;
-        error = tinyusb_msc_install_driver(&driver_config);
+        esp_err_t error = tinyusb_msc_install_driver(&driver_config);
         if (error != ESP_OK)
         {
             (void)deinitializeUsbMsc();
@@ -424,6 +416,17 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
             return error;
         }
         usb_msc_storage_ = storage;
+
+        // Reserve the fixed-size TinyUSB storage first. Only the SD write
+        // staging buffer can shrink, and it must be ready before enumeration.
+        error = ::bsp::detail::initializeUsbMscIo(sd_card_);
+        if (error != ESP_OK)
+        {
+            ESP_LOGE(kTag, "MSC write staging failed: %s", esp_err_to_name(error));
+            (void)deinitializeUsbMsc();
+            return error;
+        }
+        usb_msc_io_initialized_ = true;
 
         tinyusb_config_t usb_config = TINYUSB_DEFAULT_CONFIG(onUsbEvent);
         usb_config.descriptor.device = &kDeviceDescriptor;

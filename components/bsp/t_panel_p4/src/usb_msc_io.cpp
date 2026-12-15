@@ -3,6 +3,7 @@
 #if CONFIG_TINYUSB_MSC_ENABLED
 #include "usb_msc_io.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <esp_heap_caps.h>
 #include <esp_log.h>
@@ -19,6 +20,7 @@ namespace
     constexpr char kTag[] = "t_panel_p4_msc";
     sdmmc_card_t *active_card{};
     void *write_buffer{};
+    size_t write_sectors{};
 
     class IoLock
     {
@@ -108,25 +110,36 @@ namespace bsp::detail
             return error;
         if (alignment < 4)
             alignment = 4;
-        write_buffer = heap_caps_aligned_alloc(alignment, CONFIG_TINYUSB_MSC_BUFSIZE,
-                                               MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+        constexpr auto caps = MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL;
+        const size_t sector_size = card->csd.sector_size;
+        size_t sectors = CONFIG_TINYUSB_MSC_BUFSIZE / sector_size;
+        for (; sectors > 0; sectors /= 2)
+        {
+            const size_t bytes = sectors * sector_size;
+            if (bytes > heap_caps_get_largest_free_block(caps))
+                continue;
+            write_buffer = heap_caps_aligned_alloc(alignment, bytes, caps);
+            if (write_buffer)
+                break;
+        }
         if (!write_buffer)
             return ESP_ERR_NO_MEM;
-        if (!card->host.check_buffer_alignment(card->host.slot, write_buffer,
-                                               CONFIG_TINYUSB_MSC_BUFSIZE))
+        if (!card->host.check_buffer_alignment(card->host.slot, write_buffer, sectors * sector_size))
         {
             heap_caps_free(write_buffer);
             write_buffer = nullptr;
             return ESP_ERR_INVALID_STATE;
         }
+        write_sectors = sectors;
         active_card = card;
 #if CONFIG_T_PANEL_P4_USB_MSC_DIAGNOSTICS
         reads = {};
         writes = {};
         last_report_us = esp_timer_get_time();
 #endif
-        ESP_LOGI(kTag, "write staging: %u bytes, alignment=%u, buffer=%p",
-                 CONFIG_TINYUSB_MSC_BUFSIZE, static_cast<unsigned>(alignment), write_buffer);
+        ESP_LOGI(kTag, "write staging: %u bytes, FIFO=%u, alignment=%u, buffer=%p",
+                 static_cast<unsigned>(sectors * sector_size), CONFIG_TINYUSB_MSC_BUFSIZE,
+                 static_cast<unsigned>(alignment), write_buffer);
         if (CONFIG_TINYUSB_MSC_BUFSIZE < 32768)
             ESP_LOGW(kTag, "MSC FIFO is %u bytes; select 32768 in menuconfig for tested throughput",
                      CONFIG_TINYUSB_MSC_BUFSIZE);
@@ -143,6 +156,7 @@ namespace bsp::detail
         report("WRITE", writes);
 #endif
         active_card = nullptr;
+        write_sectors = 0;
         heap_caps_free(write_buffer);
         write_buffer = nullptr;
     }
@@ -163,17 +177,29 @@ extern "C" esp_err_t __wrap_sdmmc_write_sectors(sdmmc_card_t *card, const void *
 #if CONFIG_T_PANEL_P4_USB_MSC_DIAGNOSTICS
     const auto begin = esp_timer_get_time();
 #endif
-    const bool staged = bytes <= CONFIG_TINYUSB_MSC_BUFSIZE &&
+    const bool staged = sectors > 0 && sectors <= CONFIG_TINYUSB_MSC_BUFSIZE / card->csd.sector_size &&
                         !card->host.check_buffer_alignment(card->host.slot, src, bytes);
+    esp_err_t error = ESP_OK;
     if (staged)
     {
-        std::memcpy(write_buffer, src, bytes);
-        src = write_buffer;
+        const auto *data = static_cast<const unsigned char *>(src);
+        for (size_t offset = 0; offset < sectors;)
+        {
+            const size_t count = std::min(write_sectors, sectors - offset);
+            const size_t length = count * card->csd.sector_size;
+            std::memcpy(write_buffer, data, length);
+            error = __real_sdmmc_write_sectors(card, write_buffer, start + offset, count);
+            if (error != ESP_OK)
+                break;
+            data += length;
+            offset += count;
+        }
     }
-    const auto error = __real_sdmmc_write_sectors(card, src, start, sectors);
+    else
+        error = __real_sdmmc_write_sectors(card, src, start, sectors);
 #if CONFIG_T_PANEL_P4_USB_MSC_DIAGNOSTICS
     record(writes, bytes, sectors, staged,
-           card->host.check_buffer_alignment(card->host.slot, src, bytes),
+           staged || card->host.check_buffer_alignment(card->host.slot, src, bytes),
            esp_timer_get_time() - begin, error);
 #endif
     return error;

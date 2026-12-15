@@ -68,6 +68,12 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
     {
         if (isPowerInitialized())
             return ESP_OK;
+        ESP_RETURN_ON_FALSE(static_cast<std::uint8_t>(config.vbus_discharge_current) <= 3U &&
+                                config.low_battery_warning_percent >= 5U &&
+                                config.low_battery_warning_percent <= 20U &&
+                                config.low_battery_shutdown_percent <= 15U &&
+                                config.low_battery_shutdown_percent < config.low_battery_warning_percent,
+                            ESP_ERR_INVALID_ARG, kTag, "invalid discharge current or low-battery thresholds");
         if (!isI2cBusInitialized())
             ESP_RETURN_ON_ERROR(initializeI2cBus(), kTag, "initialize power I2C failed");
         if (axp517_ || axp517_transport_ || power_event_task_ != nullptr ||
@@ -101,9 +107,34 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
         if (error == ESP_OK)
             error = pdlError(axp517_->setChargeTerminationEnabled(config.enable_charge_termination), "configure AXP517 charge termination");
         if (error == ESP_OK)
-            error = pdlError(axp517_->setBoostEnabled(false), "disable AXP517 boost");
+            error = pdlError(axp517_->setBuckEnabled(config.enable_buck), "configure AXP517 buck");
         if (error == ESP_OK)
-            error = pdlError(axp517_->configureDischargePaths(false, false, false, 3U), "configure AXP517 discharge paths");
+            error = pdlError(axp517_->setBoostEnabled(config.enable_boost), "configure AXP517 boost");
+        if (error == ESP_OK)
+            error = pdlError(axp517_->setChargerEnabled(config.enable_charger), "configure AXP517 charger");
+        if (error == ESP_OK)
+            error = pdlError(axp517_->setAdcChannels(config.enable_adc ? config.adc_channels : 0U), "configure AXP517 ADC");
+        if (error == ESP_OK)
+            error = pdlError(axp517_->configureDischarge(
+                                 config.force_vbus_discharge, config.discharge_vbus_on_uvlo,
+                                 config.discharge_vsys_when_off, static_cast<std::uint8_t>(config.vbus_discharge_current)),
+                             "configure AXP517 discharge paths");
+        if (error == ESP_OK)
+            error = pdlError(axp517_->setLowBatteryThresholds(config.low_battery_warning_percent,
+                                                            config.low_battery_shutdown_percent),
+                             "configure AXP517 low-battery thresholds");
+        if (error == ESP_OK)
+        {
+            error = pdlError(axp517_->setRbfetForceEnabled(false), "configure AXP517 RBFET");
+            bool rbfet_force_enabled{};
+            if (error == ESP_OK)
+                error = readPowerRbfetForceEnabled(rbfet_force_enabled);
+            if (error == ESP_OK)
+                ESP_LOGI(kTag, "AXP517 RBFET force enabled: %s", rbfet_force_enabled ? "true" : "false");
+        }
+        // Apply the requested state on cold boot and after deinitialization.
+        // Register setters skip writes when the current value already matches;
+        // POR/EFUSE defaults alone cannot restore state after sleep.
         if (error == ESP_OK)
             error = pdlError(axp517_->setChargeLedOutputType(config.charge_led_output_type), "configure AXP517 CHGLED output type");
         if (error == ESP_OK)
@@ -124,25 +155,15 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
             }
         }
         if (error == ESP_OK)
-            error = pdlError(axp517_->setAdcChannels(config.enable_adc ? pdl::charge::Axp517::adcAll : 0U), "configure AXP517 ADC");
-        if (error == ESP_OK)
             error = pdlError(axp517_->setFuelGaugeLowFrequency(false), "disable AXP517 low-frequency fuel gauge");
         if (error == ESP_OK)
             error = pdlError(axp517_->setFuelGaugeEnabled(config.enable_fuel_gauge), "configure AXP517 fuel gauge");
         if (error == ESP_OK)
             error = pdlError(axp517_->setBatteryDetectionEnabled(config.enable_battery_detection), "configure AXP517 battery detection");
         if (error == ESP_OK)
-            error = pdlError(axp517_->setBuckEnabled(true), "enable AXP517 buck");
-        if (error == ESP_OK)
-            error = pdlError(axp517_->setChargerEnabled(config.enable_charger), "configure AXP517 charger");
-        if (error == ESP_OK)
             error = pdlError(axp517_->setBc12DetectionEnabled(config.enable_bc12_detection), "configure AXP517 BC1.2 detection");
         if (error == ESP_OK)
             error = pdlError(axp517_->setTypeCDetectionEnabled(config.enable_type_c_detection), "configure AXP517 Type-C detection");
-        if (error == ESP_OK)
-            error = pdlError(axp517_->setInterruptsEnabled(0U), "disable AXP517 interrupts");
-        if (error == ESP_OK)
-            error = pdlError(axp517_->clearInterrupts(), "clear AXP517 interrupts");
         if (error == ESP_OK)
         {
             power_interrupt_mutex_ = xSemaphoreCreateMutex();
@@ -151,6 +172,7 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
         }
         if (error == ESP_OK)
             error = setPowerInterruptEnabled(config.enable_interrupt);
+
         if (error != ESP_OK)
         {
             (void)deinitializePower();
@@ -184,7 +206,7 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
             preserveFirstError(pdlError(axp517_->setInterruptsEnabled(0U), "disable AXP517 interrupts"), first_error);
             preserveFirstError(pdlError(axp517_->setChargeLedEnabled(false), "disable AXP517 charge LED"), first_error);
             preserveFirstError(pdlError(axp517_->setBoostEnabled(false), "disable AXP517 boost"), first_error);
-            preserveFirstError(pdlError(axp517_->configureDischargePaths(false, false, false, 3U), "disable AXP517 discharge paths"), first_error);
+            preserveFirstError(pdlError(axp517_->configureDischarge(false, true, false, 0U), "disable AXP517 discharge paths"), first_error);
             preserveFirstError(pdlError(axp517_->setAdcChannels(0U), "disable AXP517 ADC"), first_error);
             preserveFirstError(pdlError(axp517_->setFuelGaugeLowFrequency(false), "disable AXP517 low-frequency fuel gauge"), first_error);
             preserveFirstError(pdlError(axp517_->setFuelGaugeEnabled(false), "disable AXP517 fuel gauge"), first_error);
@@ -338,6 +360,14 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
             return ESP_ERR_INVALID_STATE;
         return pdlError(axp517_->readModuleEnableStatus(status, timeout_ms),
                         "read AXP517 module enable status");
+    }
+
+    esp_err_t Board::readPowerRbfetForceEnabled(bool &enabled, std::uint32_t timeout_ms)
+    {
+        if (!isPowerInitialized())
+            return ESP_ERR_INVALID_STATE;
+        return pdlError(axp517_->readRbfetForceEnabled(enabled, timeout_ms),
+                        "read AXP517 RBFET force-enable configuration");
     }
 
     esp_err_t Board::setChargerEnabled(bool enabled, std::uint32_t timeout_ms)

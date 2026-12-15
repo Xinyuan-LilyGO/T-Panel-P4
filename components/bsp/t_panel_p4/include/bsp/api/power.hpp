@@ -12,6 +12,9 @@
                                                 std::uint32_t timeout_ms = 100);
         [[nodiscard]] esp_err_t readPowerModuleEnableStatus(
             pdl::charge::Axp517ModuleEnableStatus &status, std::uint32_t timeout_ms = 100);
+        // REG13H[0] is the force-enable override, not the actual RBFET state.
+        [[nodiscard]] esp_err_t readPowerRbfetForceEnabled(
+            bool &enabled, std::uint32_t timeout_ms = 100);
         [[nodiscard]] esp_err_t setChargerEnabled(bool enabled, std::uint32_t timeout_ms = 100);
         [[nodiscard]] esp_err_t getChargerEnabled(bool &enabled, std::uint32_t timeout_ms = 100);
         [[nodiscard]] esp_err_t setChargeLedEnabled(bool enabled, std::uint32_t timeout_ms = 100);

@@ -20,7 +20,7 @@ extern "C" {
  * Optional config:
  * - LV_PM_SKIP_DISPLAY_INIT: do not call littlevgl2rtt_init() on RT-Thread
  * - LV_PM_CALL_LV_INIT: call lv_init() in ui_init() on ESP-IDF/Arduino
- * - LV_PM_TASK_STACK_SIZE: UI task stack size, default 8 KB
+ * - LV_PM_TASK_STACK_SIZE: UI task stack size, default 32 KB
  * - LV_PM_TASK_PRIORITY: UI task priority, default 5 on FreeRTOS
  */
 #if defined(LV_PM_USE_RTTHREAD) || defined(RTTHREAD_VERSION) || defined(__RTTHREAD__)
@@ -208,54 +208,6 @@ void ui_lock(void);
 void ui_unlock(void);
 
 device_switch_t *get_device_switch(void);
-
-/* UI color */
-#define LV_COLOR_THEME_BLACK         0x000000
-#define LV_COLOR_THEME_WHITE         0xffffff
-#define LV_COLOR_THEME_GREEN         0x00ff00
-#define LV_COLOR_THEME_MATTER        0x32B67A
-#define LV_COLOR_THEME_BUSINESS      0x167c80
-#define LV_COLOR_THEME_LE_CARNAVAL   0x005397
-#define LV_COLOR_THEME_YELLOW        0xff9d00
-#define LV_COLOR_THEME_YELLOW_2        0xF0CF61
-#define LV_COLOR_WARM_RED            0xff0027
-#define LV_COLOR_BTN_BLUE            0x2195f6
-#define LV_COLOR_BTN_BLUE_2            0x0BBCD6
-#define LV_COLOR_THEME_SWAN_DIVE     0xF9F7E8
-#define LV_COLOR_THEME_GRAY          0xa1a1a1
-#define LV_COLOR_THEME_DIM_GRAY      0x3a3a3a
-
-#define COLOR_BG        0x101216
-#define COLOR_PANEL     0x1A1D24
-#define COLOR_PANEL_2   0x222733
-#define COLOR_PANEL_3   0x2a2a2a
-#define COLOR_TEXT      0xF5F7FA
-#define COLOR_MUTED     0x9AA3B2
-#define COLOR_ACCENT    0x4CC9F0
-#define COLOR_SUCCESS   0x7EE787
-
-#define UI_BG          0x050510
-#define UI_PANEL       0x10101F
-#define UI_PANEL_HL    0x18182A
-#define UI_LINE        0x22304A
-#define UI_TEXT        0xEAF7FF
-#define UI_MUTED       0x7F8EA3
-#define UI_PRIMARY     0x4CC9F0
-#define UI_SECONDARY   0x58D68D
-#define UI_WARN        0xFFE66D
-#define UI_OK          0x00ff00
-#define UI_ERROR       0xff0027
-
-#define UI_COLOR_1     0x192234
-#define UI_COLOR_2     0x223047
-#define UI_COLOR_3     0x33445F
-#define UI_COLOR_4     0xF5F7FC
-#define UI_COLOR_5     0xACB7C9
-#define UI_COLOR_6     0x087E73
-#define UI_COLOR_7     0x153E3A
-#define UI_COLOR_8     0x58D68D
-#define UI_COLOR_9     0xFFC857
-#define UI_COLOR_10     0xFF4D6D
 
 #ifdef __cplusplus
 }
