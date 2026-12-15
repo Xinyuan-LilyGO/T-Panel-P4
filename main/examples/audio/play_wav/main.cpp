@@ -36,7 +36,8 @@ extern "C" void app_main(void)
     config.enable_capture = false;
     config.enable_speaker = true;
     config.no_dac_reference = false;
-
+    
+    ESP_ERROR_CHECK(board.initializePower());
     ESP_ERROR_CHECK(board.initializeAudio(config));
     ESP_LOGI("audio", "WAV PCM: %lu Hz, 16-bit stereo, %zu bytes",
              static_cast<unsigned long>(pcm.sample_rate_hz), pcm.size);

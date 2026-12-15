@@ -7,8 +7,10 @@ camera configuration captures 1920x1080 RAW10 and converts it to RGB565.
 
 This example initializes the display, camera and PPA before starting camera
 streaming. It uses PPA to center-crop the camera frame to the selected display's
-aspect ratio: 960x960 scaled to 720x720 on standard/round, or 480x960 scaled to
-720x1440 on rect. The example selects RGB888 capture and display input,
+aspect ratio. The crop is calculated from the active sensor mode, so the
+1280x720 mode is cropped to 720x720 and scaled to 720x720 on standard/round;
+on rect panels it uses the largest centered crop that fits the 720x1440 aspect
+ratio. The example selects RGB888 capture and display input,
 independently of the 24-bit panel output. The three RGB888 capture buffers use
 about 17.8 MiB of PSRAM. All board profiles share the same camera implementation and
 DMA buffer protection. Pass a `CameraConfig` to `initializeCamera()` to select

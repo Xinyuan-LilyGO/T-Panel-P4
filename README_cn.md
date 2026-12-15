@@ -2,47 +2,36 @@
 
 ## 项目简介
 T-Panel-P4 是一个面向 ESP32-P4 触摸屏开发板的 ESP-IDF 项目，要求 ESP-IDF 5.5.3 及以上版本。
-工程提供板级支持包（BSP）、可复用的外设驱动，以及显示、触摸、摄像头、音频、SD 卡、USB MSC、LoRa、LVGL 和 ESP32-C5 通信等示例应用。
+工程提供板级支持包（BSP）、可复用的外设驱动，以及显示、触摸、摄像头、音频、SD 卡、USB OTG、LoRa、LVGL 和 ESP32-C5 通信等示例应用。
 目前通过 `standard`、`round` 和 `rect` 三个硬件选项支持不同的板卡形态。
-三款开发板共用 [`t_panel_p4` BSP](components/bsp/t_panel_p4/README.md)，每款板的引脚表和 SDK 默认配置单独保存。
+三款开发板共用 [T-Panel-P4 BSP](components/bsp/t_panel_p4/README_cn.md)，每款板的引脚表和 SDK 默认配置单独保存。
 
 ### 开发板
 以下信息来自工程中的 BSP 头文件、屏幕初始化表，以及各示例的 `sdkconfig.defaults` 配置文件。
 
-| 项目          | T-Panel-P4 Standard | T-Panel-P4 Round | T-Panel-P4 Rect    |
-| ------------- | ------------------- | ---------------- | ------------------ |
-| 硬件选项      | `standard`          | `round`          | `rect`             |
-| 主控芯片      | ESP32-P4(V3.2)      | ESP32-P4(V3.2)   | ESP32-P4(V3.2)     |
-| SPI NOR Flash | 16 MB               | 16 MB            | 16 MB              |
-| 外部 PSRAM    | 32MB                | 32MB             | 32MB               |
-| 屏幕型号      | JD9365TX            | JD9365DA         | ILI9882            |
-| 屏幕尺寸      | 5.08 英寸           | 4.0 英寸         | 5.5 英寸           |
-| 屏幕分辨率    | 720 × 720           | 720 × 720        | 720 × 1440         |
-| 像素格式      | RGB565/RGB888       | RGB565/RGB888    | RGB565/RGB888      |
-| 接口          | MIPI-DSI，2lane     | MIPI-DSI，2lane  | MIPI-DSI，2lane    |
-| 触摸控制器    | Jadard              | GT911            | ILI9882            |
-| 音频编解码器  | ES8389              | ES8389           | ES8389，ES7210     |
-| 摄像头传感器  | OV2710              | OV2710           | OV2710             |
-| 从机          | ESP32C5             | ESP32C5          | ---                |
-| lora模块      | LR2021              | LR2021           | ---                |
-| 传感器        | ---                 | ---              | QMI8656C & QMC6309 |
-| 电机          | ---                 | ---              | DRV2605            |
+| 项目          | T-Panel-P4 Standard | T-Panel-P4 Round | T-Panel-P4 Rect     |
+| ------------- | ------------------- | ---------------- | ------------------- |
+| 硬件选项      | `standard`          | `round`          | `rect`              |
+| 主控芯片      | ESP32-P4(V3.2)      | ESP32-P4(V3.2)   | ESP32-P4(V3.2)      |
+| SPI NOR Flash | 16 MB               | 16 MB            | 16 MB               |
+| 外部 PSRAM    | 32MB                | 32MB             | 32MB                |
+| 屏幕型号      | JD9365TX            | JD9365DA         | ILI9882             |
+| 屏幕尺寸      | 5.08 英寸           | 4.0 英寸         | 5.5 英寸            |
+| 屏幕分辨率    | 720 × 720           | 720 × 720        | 720 × 1440          |
+| 像素格式      | RGB565/RGB888       | RGB565/RGB888    | RGB565/RGB888       |
+| 接口          | MIPI-DSI，2lane     | MIPI-DSI，2lane  | MIPI-DSI，2lane     |
+| 触摸控制器    | Jadard              | GT911            | ILI9882             |
+| 音频编解码器  | ES8389              | ES8389           | ES8389，ES7210(AEC) |
+| 摄像头传感器  | OV2710              | OV2710           | OV2710              |
+| 从机          | ESP32C5             | ESP32C5          | ---                 |
+| lora模块      | LR2021              | LR2021           | ---                 |
+| 传感器        | ---                 | ---              | QMI8656C & QMC6309  |
+| 电机          | ---                 | ---              | DRV2605             |
+| 摄像头闪光灯  | ---                 | ---              | LED                 |
 
 ESP-IDF 示例存放在 `main/examples` 目录下。根工程在配置阶段为共用 BSP 选择硬件配置，并选择一个示例目录。
 选择逻辑位于 `cmake/t_panel_p4_config.cmake`。
 请在工程根目录执行编译；`main/examples` 下的目录是示例片段，并不是可以独立编译的 ESP-IDF 工程。
-
-## 硬件应用场景（Standard / Round）
-
-以下场景可基于现有硬件和示例进行开发，具体产品功能需要在示例基础上扩展。
-
-| 应用场景                       | 硬件能力与示例入口                                                                                                                                                     |
-| ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 智能家居控制面板、设备人机界面 | Standard 的 5.08 英寸方形屏适合多功能控制界面；Round 的 4.0 英寸圆形屏适合仪表、状态显示和旋钮式触摸界面。可从 `lcd_touch`、`lvgl_lcd_touch`、`lvgl_fps_test` 入手。   |
-| 联网显示与无线设备控制         | 通过 ESP32-C5 的 SDIO 连接使用 Wi-Fi 和 BLE；`sdio_esp32c5` 演示联网，`factory_standard` / `factory_round` 提供综合交互界面。ESP32-C5 需要配套的 ESP-Hosted 从机固件。 |
-| LoRa 数据采集终端与状态看板    | LR2021 可用于远距离无线数据收发，再通过触摸屏显示数据或设置参数；参考 `lr2021`。                                                                                       |
-| 摄像头预览与音频交互终端       | OV2710 摄像头、ES8389 音频编解码器和显示屏可用于预览、录音及播放；参考 `camera`、`audio/loopback`、`audio/play_wav`、`audio/play_sd_mp3`。                             |
-| 本地媒体存储与文件传输         | SD 卡用于保存文件和媒体，USB MSC 可将 SD 卡作为电脑端的 USB 存储设备；参考 `sd`、`usb_msc`。USB MSC 工作时，SD 卡由 USB 主机独占。                                     |
 
 ## 引脚映射（Standard / Round）
 
@@ -91,20 +80,19 @@ LCD 图像数据使用 MIPI-DSI，摄像头图像数据使用 MIPI-CSI；这些�
 
 ## 项目结构
 
-| 目录 / 文件                                     | 主要职责                                                                                                                                      |
-| ----------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| `CMakeLists.txt`、`build.ps1`                   | 根工程构建入口；选择板型和示例，隔离构建目录并生成合并固件。                                                                                  |
-| `cmake/`                                        | 板型 / 示例选择、硬件兼容性检查，以及所选示例的主组件模板。                                                                                   |
-| `main/CMakeLists.txt`、`main/examples/`         | 注册所选示例的源文件和依赖；包含单外设示例以及 `factory_standard`、`factory_round` 综合应用。                                                 |
-| `components/bsp/t_panel_p4/`                    | 共用 BSP；`include/bsp/` 提供板级 API 和引脚定义，`src/` 负责供电时序、总线与外设初始化，`profiles/` 保存板型默认配置。                       |
-| `components/peripheral_drivers_lib/`            | 芯片级驱动库；`include/pdl/` 定义接口，`src/drivers/` 实现显示、触摸、音频、电源等驱动，`port/esp_idf/` 适配 ESP-IDF 总线、延时和 GPIO 中断。 |
-| `components/connectivity/esp32c5_connectivity/` | 基于 ESP-Hosted 和 esp_wifi_remote 管理 P4 与 C5 的 SDIO 通信、Wi-Fi、蓝牙控制器及连接恢复。                                                  |
-| `components/lvgl_page_manager/`                 | LVGL 页面注册、切换和页面生命周期管理。                                                                                                       |
-| `managed_components/`、`dependencies.lock`      | ESP-IDF Component Manager 下载的第三方依赖及其版本锁定记录。                                                                                  |
-| `hardware/`、`doc/`                             | 开发板原理图、芯片 / 屏幕规格书及参考资料。                                                                                                   |
-| `firmware/`                                     | 预编译固件，包括 ESP32-C5 的 ESP-Hosted 从机镜像。                                                                                            |
-| `.vscode/`                                      | ESP-IDF 插件设置及构建、烧录、监视任务。                                                                                                      |
-| `partitions.csv`、`build/`                      | Flash 分区布局；按板型和示例存放的构建产物、配置与缓存。                                                                                      |
+| 目录 / 文件                                | 主要职责                                                                                                                                      |
+| ------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CMakeLists.txt`、`build.ps1`              | 根工程构建入口；选择板型和示例，隔离构建目录并生成合并固件。                                                                                  |
+| `cmake/`                                   | 板型 / 示例选择、硬件兼容性检查，以及所选示例的主组件模板。                                                                                   |
+| `main/CMakeLists.txt`、`main/examples/`    | 注册所选示例的源文件和依赖；包含单外设示例以及 `factory_standard`、`factory_round` 综合应用。                                                 |
+| `components/bsp/t_panel_p4/`               | 共用 BSP；`include/bsp/` 提供板级 API 和引脚定义，`src/` 负责供电时序、ESP32-C5 从机、总线与外设初始化，`profiles/` 保存板型默认配置。        |
+| `components/peripheral_drivers_lib/`       | 芯片级驱动库；`include/pdl/` 定义接口，`src/drivers/` 实现显示、触摸、音频、电源等驱动，`port/esp_idf/` 适配 ESP-IDF 总线、延时和 GPIO 中断。 |
+| `components/lvgl_page_manager/`            | LVGL 页面注册、切换和页面生命周期管理。                                                                                                       |
+| `managed_components/`、`dependencies.lock` | ESP-IDF Component Manager 下载的第三方依赖及其版本锁定记录。                                                                                  |
+| `hardware/`、`doc/`                        | 开发板原理图、芯片 / 屏幕规格书及参考资料。                                                                                                   |
+| `firmware/`                                | 预编译固件，包括 ESP32-C5 的 ESP-Hosted 从机镜像。                                                                                            |
+| `.vscode/`                                 | ESP-IDF 插件设置及构建、烧录、监视任务。                                                                                                      |
+| `partitions.csv`、`build/`                 | Flash 分区布局；按板型和示例存放的构建产物、配置与缓存。                                                                                      |
 
 ## 支持的编译环境
 

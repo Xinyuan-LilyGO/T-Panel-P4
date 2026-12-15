@@ -28,13 +28,6 @@ namespace
     constexpr char kTag[] = "camera";
     constexpr std::uint32_t kDisplayWidth = bsp::Board::displayWidth;
     constexpr std::uint32_t kDisplayHeight = bsp::Board::displayHeight;
-    // Keep the preview's aspect ratio on both square and portrait panels.
-    // Square: 960x960 * 0.75 -> 720x720. Portrait: 480x960 * 1.5 -> 720x1440.
-    constexpr std::uint32_t kPreviewCropHeight = 960;
-    constexpr std::uint32_t kPreviewCropWidth =
-        kDisplayWidth * kPreviewCropHeight / kDisplayHeight;
-    constexpr float kPreviewScale =
-        static_cast<float>(kDisplayHeight) / kPreviewCropHeight;
     // Select CAM_CTLR_COLOR_RGB565 or CAM_CTLR_COLOR_RGB888 for the preview.
     // Camera output, PPA formats, display input and buffer sizes follow it.
     constexpr cam_ctlr_color_t kCameraOutputColorType = CAM_CTLR_COLOR_RGB888;
@@ -58,9 +51,6 @@ namespace
     constexpr std::uint32_t kDisplayWaitMilliseconds = 100;
     constexpr std::int64_t kStatisticsIntervalUs = 1'000'000;
 
-    static_assert(kPreviewCropWidth * kDisplayHeight == kPreviewCropHeight * kDisplayWidth);
-    static_assert(kPreviewCropWidth % 2U == 0U);
-
     struct Application
     {
         // Owns sensor, CSI/ISP, panel and PSRAM buffers for the app's lifetime.
@@ -73,6 +63,12 @@ namespace
         esp_lcd_panel_handle_t panel{};
         std::array<void *, kDisplayBufferCount> display_buffers{};
         std::size_t camera_frame_size{};
+        // Source crop and scale are derived from the selected sensor mode and
+        // the panel aspect ratio. This keeps 1280x720 modes valid as well as
+        // larger modes such as 1920x1080.
+        std::uint32_t preview_crop_width{};
+        std::uint32_t preview_crop_height{};
+        float preview_scale{};
         // A binary semaphore coalesces periodic refresh events; it is not a
         // queue of frame completions and does not identify a particular buffer.
         SemaphoreHandle_t display_ready{};
@@ -147,12 +143,29 @@ namespace
     esp_err_t initializePreviewProcessing(Application &app)
     {
         app.camera_mode = app.board.cameraModeInfo();
-        ESP_RETURN_ON_FALSE(
-            app.camera_mode.width >= kPreviewCropWidth &&
-                app.camera_mode.height >= kPreviewCropHeight,
-            ESP_ERR_NOT_SUPPORTED,
-            kTag,
-            "Camera mode is too small for the preview crop");
+        ESP_RETURN_ON_FALSE(app.camera_mode.width > 0 && app.camera_mode.height > 0,
+                            ESP_ERR_INVALID_ARG, kTag, "Invalid camera mode dimensions");
+
+        // Fit the largest centered source rectangle to the display aspect
+        // ratio. Round the width down to an even pixel for CSI/PPA alignment.
+        const std::uint64_t width_for_display =
+            static_cast<std::uint64_t>(app.camera_mode.height) * kDisplayWidth /
+            kDisplayHeight;
+        if (width_for_display <= app.camera_mode.width)
+        {
+            app.preview_crop_width = static_cast<std::uint32_t>(width_for_display) & ~1U;
+            app.preview_crop_height = app.camera_mode.height;
+        }
+        else
+        {
+            app.preview_crop_width = app.camera_mode.width & ~1U;
+            app.preview_crop_height = static_cast<std::uint32_t>(
+                static_cast<std::uint64_t>(app.camera_mode.width) * kDisplayHeight /
+                kDisplayWidth);
+        }
+        ESP_RETURN_ON_FALSE(app.preview_crop_width >= 2 && app.preview_crop_height >= 2,
+                            ESP_ERR_NOT_SUPPORTED, kTag, "Camera mode is too small for preview");
+        app.preview_scale = static_cast<float>(kDisplayHeight) / app.preview_crop_height;
 
         ppa_client_config_t config{};
         config.oper_type = PPA_OPERATION_SRM;
@@ -171,13 +184,13 @@ namespace
         // the centered rectangle to read from that full camera image.
         operation.in.pic_w = app.camera_mode.width;
         operation.in.pic_h = app.camera_mode.height;
-        operation.in.block_w = kPreviewCropWidth;
-        operation.in.block_h = kPreviewCropHeight;
+        operation.in.block_w = app.preview_crop_width;
+        operation.in.block_h = app.preview_crop_height;
         // Round the horizontal crop origin down to an even pixel position.
         operation.in.block_offset_x =
-            ((app.camera_mode.width - kPreviewCropWidth) / 2U) & ~1U;
+            ((app.camera_mode.width - app.preview_crop_width) / 2U) & ~1U;
         operation.in.block_offset_y =
-            (app.camera_mode.height - kPreviewCropHeight) / 2U;
+            (app.camera_mode.height - app.preview_crop_height) / 2U;
         operation.in.srm_cm = kPreviewPpaColorMode;
         // PPA writes into a full LCD framebuffer, avoiding an intermediate
         // application buffer and an additional image copy before submission.
@@ -188,8 +201,8 @@ namespace
         // Hardware R/B exchange is part of the existing scale job; no CPU copy.
         operation.rgb_swap = kPreviewRgbSwap;
         operation.rotation_angle = PPA_SRM_ROTATION_ANGLE_0;
-        operation.scale_x = kPreviewScale;
-        operation.scale_y = kPreviewScale;
+        operation.scale_x = app.preview_scale;
+        operation.scale_y = app.preview_scale;
         // The source frame can be released as soon as this blocking job returns.
         operation.mode = PPA_TRANS_MODE_BLOCKING;
 
@@ -199,8 +212,8 @@ namespace
             static_cast<unsigned int>(app.camera_mode.width),
             static_cast<unsigned int>(app.camera_mode.height),
             kUseRgb888 ? "RGB888" : "RGB565",
-            static_cast<unsigned int>(kPreviewCropWidth),
-            static_cast<unsigned int>(kPreviewCropHeight),
+            static_cast<unsigned int>(app.preview_crop_width),
+            static_cast<unsigned int>(app.preview_crop_height),
             static_cast<unsigned int>(kDisplayWidth),
             static_cast<unsigned int>(kDisplayHeight),
             kPreviewRgbSwap ? "on" : "off");
@@ -256,10 +269,18 @@ namespace
             {
                 // A temporarily missing camera frame is retryable; no frame
                 // was acquired, so this path has nothing to release.
+                const auto statistics = app.board.cameraStatistics();
                 ESP_LOGW(
                     kTag,
-                    "No camera frame received for %u ms",
-                    static_cast<unsigned int>(kFrameWaitMilliseconds));
+                    "No camera frame received for %u ms (received=%" PRIu32
+                    ", dropped=%" PRIu32 ", recoveries=%" PRIu32 "/%" PRIu32
+                    ", last_error=%s)",
+                    static_cast<unsigned int>(kFrameWaitMilliseconds),
+                    statistics.received_frames,
+                    statistics.dropped_frames,
+                    statistics.recovery_count,
+                    statistics.recovery_failures,
+                    esp_err_to_name(statistics.last_error));
                 continue;
             }
             if (acquire_error == ESP_ERR_NOT_FOUND)
@@ -362,7 +383,7 @@ namespace
     {
         ESP_RETURN_ON_ERROR(initializeDisplay(app), kTag, "Initialize display failed");
         bsp::T_PANEL_P4_BSP_NAMESPACE::CameraConfig config{};
-        config.mode = pdl::camera::Ov2710Mode::raw10_1920x1080_25fps;
+        config.mode = pdl::camera::Ov2710Mode::raw10_1280x720_25fps;
         config.input_data_color_type = CAM_CTLR_COLOR_RAW10;
         config.output_data_color_type = kCameraOutputColorType;
         config.auto_exposure_target = 0x28;

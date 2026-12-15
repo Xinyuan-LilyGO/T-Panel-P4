@@ -39,19 +39,6 @@ The selection logic is kept in `cmake/t_panel_p4_config.cmake`.
 Build from the repository root; the directories under `main/examples` contain
 example fragments, not standalone ESP-IDF projects.
 
-## Hardware application scenarios (Standard / Round)
-
-The existing hardware and examples provide starting points for the following
-applications. Product-specific features require further development.
-
-| Application                                    | Hardware capabilities and example entry points                                                                                                                                                                                              |
-| ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Smart-home control panels and device HMIs      | Standard's 5.08-inch square display suits multifunction control interfaces; Round's 4.0-inch circular display suits gauges, status displays, and dial-style touch interfaces. Start with `lcd_touch`, `lvgl_lcd_touch`, or `lvgl_fps_test`. |
-| Connected displays and wireless device control | The ESP32-C5 provides Wi-Fi and BLE over SDIO. `sdio_esp32c5` demonstrates networking, while `factory_standard` / `factory_round` provide integrated user interfaces. The C5 requires matching ESP-Hosted slave firmware.                   |
-| LoRa data terminals and status displays        | Use the LR2021 for long-range wireless data exchange, with the touchscreen displaying readings or configuring parameters; see `lr2021`.                                                                                                     |
-| Camera preview and audio terminals             | Combine the OV2710 camera, ES8389 audio codec, and display for preview, recording, and playback; see `camera`, `audio/loopback`, `audio/play_wav`, and `audio/play_sd_mp3`.                                                                 |
-| Local media storage and file transfer          | Store files and media on an SD card, or expose the card to a computer as USB mass storage; see `sd` and `usb_msc`. The USB host has exclusive access to the SD card while USB MSC is active.                                                |
-
 ## Pin mapping (Standard / Round)
 
 The tables below follow the BSP's [Standard pin definitions](components/bsp/t_panel_p4/include/bsp/pins/standard.hpp)
@@ -106,9 +93,8 @@ For connectors and complete wiring, see the matching board revision's schematic 
 | `CMakeLists.txt`, `build.ps1`                   | Root build entry points; select hardware and example, isolate build directories, and generate merged firmware.                                                                                     |
 | `cmake/`                                        | Hardware / example selection, hardware compatibility checks, and the main-component template for the selected example.                                                                             |
 | `main/CMakeLists.txt`, `main/examples/`         | Register the selected example's sources and dependencies; contain individual peripheral examples and the integrated `factory_standard` and `factory_round` applications.                           |
-| `components/bsp/t_panel_p4/`                    | Shared BSP; `include/bsp/` provides board APIs and pin definitions, `src/` handles power sequencing and bus / peripheral initialization, and `profiles/` holds board defaults.                     |
+| `components/bsp/t_panel_p4/`                    | Shared BSP; `include/bsp/` provides board APIs and pin definitions, `src/` handles power sequencing, ESP32-C5 slave, and bus / peripheral initialization, and `profiles/` holds board defaults. |
 | `components/peripheral_drivers_lib/`            | Chip drivers; `include/pdl/` defines interfaces, `src/drivers/` implements display, touch, audio, power, and other drivers, and `port/esp_idf/` adapts ESP-IDF buses, delays, and GPIO interrupts. |
-| `components/connectivity/esp32c5_connectivity/` | Manage P4-to-C5 SDIO communication, Wi-Fi, the Bluetooth Controller, and connection recovery using ESP-Hosted and esp_wifi_remote.                                                                 |
 | `components/lvgl_page_manager/`                 | LVGL page registration, navigation, and page lifecycle management.                                                                                                                                 |
 | `managed_components/`, `dependencies.lock`      | Third-party dependencies downloaded by ESP-IDF Component Manager and their locked versions.                                                                                                        |
 | `hardware/`, `doc/`                             | Board schematics, chip / display datasheets, and reference material.                                                                                                                               |
@@ -305,4 +291,3 @@ Then build it with:
 ```
 
 Its output will be written to `build/standard-<name>`.
-
