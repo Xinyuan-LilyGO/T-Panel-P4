@@ -1,742 +1,446 @@
-#include "page_common.hpp"
-#include "page_registry.hpp"
-#include <services/lora_control.h>
-#include <services/service_context.hpp>
-
-#include <cstddef>
-#include <cstdint>
-#include <cstdio>
-#include <algorithm>
-
+#include "page_common.h"
+#include "../assets/image/app_icons.h"
+#include "../../services/service_context.hpp"
+#include "../../services/lora_control.h"
+#include <bsp/api/board.hpp>
 #include <esp_timer.h>
+#include <cstdio>
+#include <ctime>
 
-namespace factory::ui
-{
-    namespace
-    {
-        // Shared column and row spacing keep controls inside the 720px round display.
-        constexpr lv_coord_t kContentWidth = 480;
-        constexpr lv_coord_t kContentLeft = (720 - kContentWidth) / 2;
-        constexpr lv_coord_t kRowGap = 16;
-        constexpr lv_coord_t kStatusTop = 176;
-        constexpr lv_coord_t kStatusHeight = 72;
-        constexpr lv_coord_t kMessageTop = kStatusTop + kStatusHeight + kRowGap;
-        constexpr lv_coord_t kMessageHeight = 240;
-        constexpr lv_coord_t kInputTop = kMessageTop + kMessageHeight + kRowGap;
-        constexpr lv_coord_t kInputHeight = 48;
-        constexpr lv_coord_t kKeyboardInputTop = 276;
-        constexpr lv_coord_t kSendWidth = 100;
-        constexpr lv_coord_t kInputWidth = kContentWidth - kRowGap - kSendWidth;
-        constexpr lv_coord_t kModeTop = kInputTop + kInputHeight + kRowGap;
-        constexpr lv_coord_t kModeButtonWidth = 150;
-        constexpr lv_coord_t kModeButtonHeight = 44;
-        constexpr std::size_t kMaxMessages = 20;
-        constexpr lv_coord_t kMessageBubbleHeight = 58;
-        constexpr lv_coord_t kMessageBubbleGap = 8;
-        constexpr lv_coord_t kMessageBubbleWidth = 330;
-        constexpr std::size_t kSettingCount = 6;
+extern "C" {
+LV_IMAGE_DECLARE(send);
+LV_IMAGE_DECLARE(set);
+}
 
-        enum class LoraMode : std::uint8_t
-        {
-            manual,
-            timed,
-            receive,
-        };
+namespace factory::ui {
+namespace {
+lv_obj_t *s_config{};
+lv_obj_t *s_frequency{};
+lv_obj_t *s_summary{};
+lv_obj_t *s_status{};
+lv_obj_t *s_log_empty{};
+lv_obj_t *s_log_view{};
+lv_obj_t *s_send_image{};
+lv_obj_t *s_transmit_icon{};
+lv_obj_t *s_dropdowns[5]{};
+lv_timer_t *s_event_timer{};
+bool s_timed_mode{};
+constexpr size_t kLogCapacity = 8;
+constexpr lv_coord_t kLogWidth = 552;
+struct LogRow {
+  lv_obj_t *row;
+  lv_obj_t *payload;
+  lv_obj_t *details;
+};
+LogRow s_log_rows[kLogCapacity]{};
+size_t s_log_next{};
 
-        struct LoraUi
-        {
-            lv_obj_t *root{};
-            lv_obj_t *status{};
-            lv_obj_t *frequency{};
-            lv_obj_t *messages{};
-            lv_obj_t *empty_message{};
-            lv_obj_t *message_hint{};
-            lv_obj_t *input{};
-            lv_obj_t *send{};
-            lv_obj_t *keyboard{};
-            lv_obj_t *timed{};
-            lv_obj_t *receive{};
-            lv_obj_t *settings{};
-            lv_obj_t *settings_panel{};
-            lv_obj_t *settings_dropdowns[kSettingCount]{};
-            lv_timer_t *event_timer{};
-            lv_obj_t *message_items[kMaxMessages]{};
-            bool message_is_tx[kMaxMessages]{};
-            std::size_t message_count{};
-            uint32_t saved_settings[kSettingCount]{1, 0, 0, 0, 10, 0};
-            LoraMode mode{LoraMode::manual};
-        };
+constexpr float kFrequencies[] = {433.0F, 868.0F, 915.0F, 2400.0F, 2450.0F};
+constexpr float kBandwidths[] = {125.0F, 250.0F, 500.0F};
+constexpr uint8_t kSpreadingFactors[] = {7, 8, 9, 10, 11, 12};
+constexpr uint8_t kCodingRates[] = {5, 6, 7, 8};
+constexpr int8_t kLowBandPowers[] = {-9, -6, -3, 0, 3, 5, 10, 14, 17, 20, 22};
+constexpr int8_t kHighBandPowers[] = {-9, -6, -3, 0, 3, 5};
+constexpr const char *kFrequencyOptions = "433 MHz\n868 MHz\n915 MHz\n2400 MHz\n2450 MHz";
+constexpr const char *kBandwidthOptions = "125 kHz\n250 kHz\n500 kHz";
+constexpr const char *kSpreadingOptions = "SF7\nSF8\nSF9\nSF10\nSF11\nSF12";
+constexpr const char *kCodingOptions = "4/5\n4/6\n4/7\n4/8";
+constexpr const char *kLowPowerOptions = "-9 dBm\n-6 dBm\n-3 dBm\n0 dBm\n3 dBm\n5 dBm\n10 dBm\n14 dBm\n17 dBm\n20 dBm\n22 dBm";
+constexpr const char *kHighPowerOptions = "-9 dBm\n-6 dBm\n-3 dBm\n0 dBm\n3 dBm\n5 dBm";
 
-        LoraUi s_lora;
+void formatTimestamp(char *buffer, size_t size) {
+  const time_t now = time(nullptr);
+  if (now > 1700000000) {
+    struct tm local{};
+    if (localtime_r(&now, &local) != nullptr &&
+        std::strftime(buffer, size, "%H:%M:%S", &local) > 0) return;
+  }
+  const uint64_t elapsed = static_cast<uint64_t>(esp_timer_get_time() / 1000000LL);
+  std::snprintf(buffer, size, "%02llu:%02llu:%02llu",
+      static_cast<unsigned long long>((elapsed / 3600U) % 100U),
+      static_cast<unsigned long long>((elapsed / 60U) % 60U),
+      static_cast<unsigned long long>(elapsed % 60U));
+}
 
-        lv_obj_t *loraLabel(lv_obj_t *parent, const char *text,
-                            const lv_font_t *font, uint32_t color)
-        {
-            return page_ui_label(parent, text, font, color);
-        }
+lv_obj_t *loraText(lv_obj_t *p, const char *t, const lv_font_t *f, lv_coord_t x,
+                   lv_coord_t y, lv_coord_t w = 400,
+                   lv_opa_t o = LV_OPA_COVER) {
+  lv_obj_t *l = page_ui_label(p, t, f, BG_COLOR_WHITE);
+  lv_obj_set_pos(l, x, y);
+  lv_obj_set_width(l, w);
+  lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
+  lv_obj_set_style_text_opa(l, o, 0);
+  return l;
+}
 
-        void stylePanel(lv_obj_t *object, lv_coord_t radius = 24)
-        {
-            if (object == nullptr)
-                return;
-            page_ui_apply_icon_style(object);
-            lv_obj_set_style_radius(object, radius, LV_PART_MAIN);
-            lv_obj_set_style_pad_all(object, 0, LV_PART_MAIN);
-            lv_obj_remove_flag(object, LV_OBJ_FLAG_SCROLLABLE);
-        }
+void createLog(lv_obj_t *root) {
+  s_status = loraText(root, "Starting receiver...", &lv_font_Inter_18pt_Regular_20,
+                      84, 170, kLogWidth);
+  lv_label_set_long_mode(s_status, LV_LABEL_LONG_DOT);
 
-        lv_obj_t *makeButton(lv_obj_t *parent, const char *text,
-                             lv_coord_t width, lv_coord_t height,
-                             lv_event_cb_t callback, void *user_data)
-        {
-            lv_obj_t *button = lv_obj_create(parent);
-            if (button == nullptr)
-                return nullptr;
-            lv_obj_set_size(button, width, height);
-            lv_obj_add_flag(button, LV_OBJ_FLAG_CLICKABLE);
-            page_ui_apply_icon_style(button);
-            lv_obj_remove_flag(button, LV_OBJ_FLAG_SCROLLABLE);
-            lv_obj_set_style_bg_opa(button, LV_OPA_30, LV_STATE_PRESSED);
-            lv_obj_set_style_text_color(button, lv_color_hex(UI_WIHTE), LV_PART_MAIN);
-            if (callback != nullptr)
-                lv_obj_add_event_cb(button, callback, LV_EVENT_CLICKED, user_data);
+  s_log_empty = lv_obj_create(root);
+  lv_obj_remove_style_all(s_log_empty);
+  lv_obj_set_size(s_log_empty, kLogWidth, 140);
+  lv_obj_align(s_log_empty, LV_ALIGN_CENTER, 0, 10);
+  lv_obj_remove_flag(s_log_empty, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_t *icon = lv_image_create(s_log_empty);
+  lv_image_set_src(icon, &dotted_lora_100);
+  lv_obj_align(icon, LV_ALIGN_TOP_MID, 0, 0);
+  lv_obj_set_style_image_recolor(icon, lv_color_hex(BG_COLOR_WHITE), 0);
+  lv_obj_set_style_image_recolor_opa(icon, LV_OPA_COVER, 0);
+  lv_obj_set_style_image_opa(icon, LV_OPA_60, 0);
+  lv_obj_t *hint = page_ui_label(s_log_empty, "No packets yet",
+                                 &lv_font_Inter_18pt_Regular_20, BG_COLOR_WHITE);
+  lv_obj_align(hint, LV_ALIGN_BOTTOM_MID, 0, 0);
+  lv_obj_set_style_text_opa(hint, LV_OPA_80, 0);
 
-            lv_obj_t *label = loraLabel(button, text, &lv_font_montserrat_16,
-                                        UI_WIHTE);
-            if (label != nullptr)
-                lv_obj_center(label);
-            return button;
-        }
+  s_log_view = lv_obj_create(root);
+  lv_obj_remove_style_all(s_log_view);
+  lv_obj_set_pos(s_log_view, 84, 214);
+  lv_obj_set_size(s_log_view, kLogWidth + 8, 312);
+  lv_obj_set_flex_flow(s_log_view, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_style_pad_row(s_log_view, 16, 0);
+  lv_obj_set_scroll_dir(s_log_view, LV_DIR_VER);
+  lv_obj_set_scrollbar_mode(s_log_view, LV_SCROLLBAR_MODE_AUTO);
+  lv_obj_set_style_bg_color(s_log_view, lv_color_hex(BG_COLOR_WHITE), LV_PART_SCROLLBAR);
+  lv_obj_set_style_bg_opa(s_log_view, LV_OPA_50, LV_PART_SCROLLBAR);
+  lv_obj_set_style_width(s_log_view, 3, LV_PART_SCROLLBAR);
+  lv_obj_set_style_radius(s_log_view, LV_RADIUS_CIRCLE, LV_PART_SCROLLBAR);
+}
 
-        void setStatus(const char *text)
-        {
-            if (s_lora.status != nullptr && text != nullptr)
-                lv_label_set_text(s_lora.status, text);
-        }
+void createLogRow(LogRow &entry) {
+  entry.row = lv_obj_create(s_log_view);
+  lv_obj_remove_style_all(entry.row);
+  lv_obj_set_size(entry.row, kLogWidth, LV_SIZE_CONTENT);
+  lv_obj_set_flex_flow(entry.row, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_style_pad_row(entry.row, 6, 0);
+  lv_obj_remove_flag(entry.row, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_remove_flag(entry.row, LV_OBJ_FLAG_SCROLLABLE);
 
-        void formatMessageTime(char *buffer, std::size_t size)
-        {
-            const std::uint64_t seconds = static_cast<std::uint64_t>(
-                esp_timer_get_time() / 1000000LL);
-            std::snprintf(buffer, size, "%02llu:%02llu:%02llu",
-                          static_cast<unsigned long long>((seconds / 3600U) % 100U),
-                          static_cast<unsigned long long>((seconds / 60U) % 60U),
-                          static_cast<unsigned long long>(seconds % 60U));
-        }
+  entry.payload = page_ui_label(entry.row, "", &lv_font_Inter_18pt_Regular_20, BG_COLOR_WHITE);
+  lv_obj_set_style_max_width(entry.payload, kLogWidth * 4 / 5, 0);
+  lv_obj_set_style_pad_hor(entry.payload, 18, 0);
+  lv_obj_set_style_pad_ver(entry.payload, 12, 0);
+  lv_obj_set_style_radius(entry.payload, 20, 0);
+  lv_obj_set_style_bg_opa(entry.payload, LV_OPA_COVER, 0);
+  lv_obj_set_style_text_line_space(entry.payload, 4, 0);
+  lv_label_set_long_mode(entry.payload, LV_LABEL_LONG_MODE_WRAP);
 
-        void layoutMessages()
-        {
-            if (s_lora.messages == nullptr)
-                return;
-            for (std::size_t index = 0; index < s_lora.message_count; ++index)
-            {
-                lv_obj_t *item = s_lora.message_items[index];
-                if (item == nullptr)
-                    continue;
-                lv_obj_set_pos(item,
-                               s_lora.message_is_tx[index] ?
-                                   kContentWidth - kMessageBubbleWidth - 12 : 12,
-                               12 + static_cast<lv_coord_t>(index) *
-                                        (kMessageBubbleHeight + kMessageBubbleGap));
-            }
-            lv_obj_set_height(s_lora.messages, kMessageHeight);
-            lv_obj_scroll_to_y(s_lora.messages, LV_COORD_MAX, LV_ANIM_ON);
-        }
+  entry.details = page_ui_label(entry.row, "", &lv_font_Inter_18pt_Regular_16, BG_COLOR_WHITE);
+  lv_obj_set_style_pad_hor(entry.details, 8, 0);
+  lv_obj_set_style_text_opa(entry.details, LV_OPA_80, 0);
+}
 
-        void addMessage(bool transmitted, const char *payload, const char *time,
-                        const char *metric)
-        {
-            if (s_lora.messages == nullptr || payload == nullptr)
-                return;
-            if (s_lora.message_count == kMaxMessages)
-            {
-                if (s_lora.message_items[0] != nullptr)
-                    lv_obj_delete(s_lora.message_items[0]);
-                for (std::size_t index = 1; index < kMaxMessages; ++index)
-                {
-                    s_lora.message_items[index - 1] = s_lora.message_items[index];
-                    s_lora.message_is_tx[index - 1] = s_lora.message_is_tx[index];
-                }
-                --s_lora.message_count;
-            }
-            lv_obj_t *bubble = lv_obj_create(s_lora.messages);
-            if (bubble == nullptr)
-                return;
-            s_lora.message_items[s_lora.message_count++] = bubble;
-            s_lora.message_is_tx[s_lora.message_count - 1] = transmitted;
-            lv_obj_set_size(bubble, kMessageBubbleWidth, kMessageBubbleHeight);
-            stylePanel(bubble, 16);
-            lv_obj_set_style_pad_all(bubble, 8, LV_PART_MAIN);
+void appendLog(const lora_control_event_t &event) {
+  LogRow &entry = s_log_rows[s_log_next];
+  s_log_next = (s_log_next + 1) % kLogCapacity;
+  if (!entry.row) createLogRow(entry);
+  else lv_obj_move_to_index(entry.row, -1);
 
-            char header[64]{};
-            std::snprintf(header, sizeof(header), "%s  %s  %s",
-                          transmitted ? "TX" : "RX",
-                          time != nullptr ? time : "--:--:--",
-                          metric != nullptr ? metric : "");
-            lv_obj_t *header_label = loraLabel(bubble, header, &lv_font_montserrat_14,
-                                               transmitted ? UI_MAIN : 0x50D890);
-            lv_obj_set_width(header_label, kMessageBubbleWidth - 16);
-            lv_obj_set_pos(header_label, 8, 5);
-            lv_obj_t *body = loraLabel(bubble, payload, &lv_font_montserrat_16,
-                                       UI_WIHTE);
-            lv_obj_set_width(body, kMessageBubbleWidth - 16);
-            lv_label_set_long_mode(body, LV_LABEL_LONG_DOT);
-            lv_obj_set_pos(body, 8, 28);
-            if (s_lora.empty_message != nullptr)
-                lv_obj_add_flag(s_lora.empty_message, LV_OBJ_FLAG_HIDDEN);
-            if (s_lora.message_hint != nullptr)
-                lv_obj_add_flag(s_lora.message_hint, LV_OBJ_FLAG_HIDDEN);
-            layoutMessages();
-        }
+  char timestamp[16]{};
+  formatTimestamp(timestamp, sizeof(timestamp));
+  const bool rx = event.type == LORA_CONTROL_EVENT_RX_PACKET;
+  const auto side = rx ? LV_FLEX_ALIGN_START : LV_FLEX_ALIGN_END;
+  lv_obj_set_flex_align(entry.row, LV_FLEX_ALIGN_START, side, side);
+  lv_obj_set_style_bg_color(entry.payload, lv_color_hex(rx ? BG_COLOR_DARK_TEAL : BG_COLOR_MINT), 0);
+  lv_obj_set_style_text_color(entry.payload, lv_color_hex(rx ? BG_COLOR_WHITE : TEXT_COLOR_LORA), 0);
+  char details[64]{};
+  if (rx)
+    std::snprintf(details, sizeof(details), "RX   %s   RSSI %.1f dBm", timestamp, event.rssi_dbm);
+  else
+    std::snprintf(details, sizeof(details), "%s   TX", timestamp);
+  lv_label_set_text(entry.details, details);
+  lv_label_set_text(entry.payload, event.payload);
+  lv_obj_add_flag(s_log_empty, LV_OBJ_FLAG_HIDDEN);
+}
 
-        void updateModeButtons()
-        {
-            const bool timed_active = s_lora.mode == LoraMode::timed;
-            const bool receive_active = s_lora.mode == LoraMode::receive;
-            if (s_lora.timed != nullptr)
-            {
-                lv_obj_set_style_bg_color(
-                    s_lora.timed,
-                    lv_color_hex(timed_active ? UI_MAIN : UI_BLACK),
-                    LV_PART_MAIN);
-                lv_obj_set_style_bg_opa(s_lora.timed, timed_active ? LV_OPA_50 : LV_OPA_10, LV_PART_MAIN);
-                lv_obj_set_style_border_color(s_lora.timed, lv_color_hex(timed_active ? UI_WIHTE : UI_WIHTE), LV_PART_MAIN);
-                lv_obj_set_style_border_opa(s_lora.timed, timed_active ? LV_OPA_COVER : LV_OPA_10, LV_PART_MAIN);
-            }
-            if (s_lora.receive != nullptr)
-            {
-                lv_obj_set_style_bg_color(
-                    s_lora.receive,
-                    lv_color_hex(receive_active ? UI_MAIN : UI_BLACK),
-                    LV_PART_MAIN);
-                lv_obj_set_style_bg_opa(s_lora.receive, receive_active ? LV_OPA_50 : LV_OPA_10, LV_PART_MAIN);
-                lv_obj_set_style_border_color(s_lora.receive, lv_color_hex(UI_WIHTE), LV_PART_MAIN);
-                lv_obj_set_style_border_opa(s_lora.receive, receive_active ? LV_OPA_COVER : LV_OPA_10, LV_PART_MAIN);
-            }
-        }
+void updateSendButton() {
+  lv_obj_set_flag(s_send_image, LV_OBJ_FLAG_HIDDEN, s_timed_mode);
+  lv_obj_set_flag(s_transmit_icon, LV_OBJ_FLAG_HIDDEN, !s_timed_mode);
+}
 
-        void modeClicked(lv_event_t *event)
-        {
-            const auto mode = static_cast<LoraMode>(reinterpret_cast<std::uintptr_t>(
-                lv_event_get_user_data(event)));
-            if (s_lora.mode == mode)
-            {
-                (void)lora_control_set_idle();
-                s_lora.mode = LoraMode::manual;
-                updateModeButtons();
-                setStatus("LoRa stopped");
-                return;
-            }
-            const bool accepted = mode == LoraMode::timed
-                ? lora_control_start_timed(1000U * (lv_dropdown_get_selected(s_lora.settings_dropdowns[5]) + 1U))
-                : lora_control_start_receive();
-            if (!accepted)
-            {
-                setStatus("LoRa command unavailable");
-                return;
-            }
-            s_lora.mode = mode;
-            updateModeButtons();
-            if (mode == LoraMode::timed)
-                setStatus("Timed transmit active");
-            else
-                setStatus("Receive active");
-        }
-
-        void keyboardHide()
-        {
-            if (s_lora.keyboard != nullptr)
-            {
-                lv_obj_add_flag(s_lora.keyboard, LV_OBJ_FLAG_HIDDEN);
-                lv_keyboard_set_textarea(s_lora.keyboard, nullptr);
-            }
-            if (s_lora.input != nullptr)
-            {
-                lv_obj_clear_state(s_lora.input, LV_STATE_FOCUSED);
-                lv_obj_set_y(s_lora.input, kInputTop);
-            }
-            if (s_lora.send != nullptr)
-                lv_obj_set_y(s_lora.send, kInputTop);
-        }
-
-        void sendClicked(lv_event_t *)
-        {
-            if (s_lora.input == nullptr)
-                return;
-            const char *text = lv_textarea_get_text(s_lora.input);
-            if (text == nullptr || text[0] == '\0')
-            {
-                setStatus("Enter a message first");
-                return;
-            }
-            if (!lora_control_send(text))
-            {
-                setStatus("LoRa transmit unavailable");
-                return;
-            }
-            lv_textarea_set_text(s_lora.input, "");
-            keyboardHide();
-            setStatus("Message queued for transmit");
-        }
-
-        void keyboardShow(lv_event_t *event)
-        {
-            if (s_lora.keyboard == nullptr)
-                return;
-            lv_obj_t *textarea = static_cast<lv_obj_t *>(lv_event_get_target(event));
-            if (textarea == nullptr)
-                return;
-            // Keep the message and Send button visible above the Wi-Fi-sized keyboard.
-            lv_obj_set_y(textarea, kKeyboardInputTop);
-            if (s_lora.send != nullptr)
-                lv_obj_set_y(s_lora.send, kKeyboardInputTop);
-            lv_obj_move_foreground(textarea);
-            if (s_lora.send != nullptr)
-                lv_obj_move_foreground(s_lora.send);
-            lv_keyboard_set_textarea(s_lora.keyboard, textarea);
-            lv_obj_clear_flag(s_lora.keyboard, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_move_foreground(s_lora.keyboard);
-            lv_obj_add_state(textarea, LV_STATE_FOCUSED);
-            lv_textarea_set_cursor_pos(textarea, LV_TEXTAREA_CURSOR_LAST);
-        }
-
-        void keyboardEvent(lv_event_t *event)
-        {
-            const lv_event_code_t code = lv_event_get_code(event);
-            if (code != LV_EVENT_READY && code != LV_EVENT_CANCEL)
-                return;
-            keyboardHide();
-        }
-
-        void updatePowerOptions();
-
-        void settingsClicked(lv_event_t *)
-        {
-            if (s_lora.settings_panel == nullptr)
-                return;
-            keyboardHide();
-            for (std::size_t index = 0; index < kSettingCount; ++index)
-            {
-                if (s_lora.settings_dropdowns[index] != nullptr)
-                    lv_dropdown_set_selected(s_lora.settings_dropdowns[index], s_lora.saved_settings[index]);
-            }
-            updatePowerOptions();
-            if (s_lora.saved_settings[0] >= 3U && s_lora.saved_settings[4] > 5U)
-                s_lora.saved_settings[4] = 5U;
-            if (s_lora.settings_dropdowns[4] != nullptr)
-                lv_dropdown_set_selected(s_lora.settings_dropdowns[4], s_lora.saved_settings[4]);
-            lv_obj_clear_flag(s_lora.settings_panel, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_move_foreground(s_lora.settings_panel);
-        }
-
-        void settingsCloseClicked(lv_event_t *)
-        {
-            for (lv_obj_t *dropdown : s_lora.settings_dropdowns)
-            {
-                if (dropdown != nullptr)
-                    lv_dropdown_close(dropdown);
-            }
-            if (s_lora.settings_panel != nullptr)
-                lv_obj_add_flag(s_lora.settings_panel, LV_OBJ_FLAG_HIDDEN);
-        }
-
-        void updatePowerOptions()
-        {
-            lv_obj_t *power = s_lora.settings_dropdowns[4];
-            lv_obj_t *frequency = s_lora.settings_dropdowns[0];
-            if (power == nullptr || frequency == nullptr)
-                return;
-            const bool high_band = lv_dropdown_get_selected(frequency) >= 3U;
-            if (high_band)
-            {
-                lv_dropdown_set_options_static(power, "-9 dBm\n-6 dBm\n-3 dBm\n0 dBm\n3 dBm\n5 dBm");
-                if (lv_dropdown_get_selected(power) > 5U)
-                    lv_dropdown_set_selected(power, 5U);
-            }
-            else
-            {
-                lv_dropdown_set_options_static(power, "-9 dBm\n-6 dBm\n-3 dBm\n0 dBm\n3 dBm\n5 dBm\n10 dBm\n14 dBm\n17 dBm\n20 dBm\n22 dBm");
-            }
-        }
-
-        void frequencyChanged(lv_event_t *)
-        {
-            updatePowerOptions();
-        }
-
-        void loadSettingsFromRadioConfig()
-        {
-            const auto *board = factory::services::board();
-            const auto *config = board != nullptr ? board->loraConfig() : nullptr;
-            if (config == nullptr)
-                return;
-
-            static const float frequencies[] = {433.0F, 868.0F, 915.0F, 2400.0F, 2450.0F};
-            static const float bandwidths[] = {125.0F, 250.0F, 500.0F};
-            static const uint8_t spreading[] = {7, 8, 9, 10, 11, 12};
-            static const uint8_t coding[] = {5, 6, 7, 8};
-            static const int8_t low_powers[] = {-9, -6, -3, 0, 3, 5, 10, 14, 17, 20, 22};
-            static const int8_t high_powers[] = {-9, -6, -3, 0, 3, 5};
-
-            auto nearestFloatIndex = [](const float *values, std::size_t count, float value) {
-                std::size_t result = 0;
-                float distance = values[0] > value ? values[0] - value : value - values[0];
-                for (std::size_t index = 1; index < count; ++index)
-                {
-                    const float candidate_distance = values[index] > value
-                                                         ? values[index] - value
-                                                         : value - values[index];
-                    if (candidate_distance < distance)
-                    {
-                        result = index;
-                        distance = candidate_distance;
-                    }
-                }
-                return result;
-            };
-            auto byteIndex = [](const uint8_t *values, std::size_t count, uint8_t value) {
-                for (std::size_t index = 0; index < count; ++index)
-                    if (values[index] == value)
-                        return index;
-                return std::size_t{0};
-            };
-
-            s_lora.saved_settings[0] = nearestFloatIndex(frequencies, 5, config->frequency_mhz);
-            s_lora.saved_settings[1] = nearestFloatIndex(bandwidths, 3, config->bandwidth_khz);
-            s_lora.saved_settings[2] = byteIndex(spreading, 6, config->spreading_factor);
-            s_lora.saved_settings[3] = byteIndex(coding, 4, config->coding_rate);
-            const bool high_band = s_lora.saved_settings[0] >= 3U;
-            const int8_t *powers = high_band ? high_powers : low_powers;
-            const std::size_t power_count = high_band ? 6U : 11U;
-            s_lora.saved_settings[4] = 0;
-            for (std::size_t index = 0; index < power_count; ++index)
-            {
-                if (powers[index] == config->output_power_dbm)
-                {
-                    s_lora.saved_settings[4] = index;
-                    break;
-                }
-            }
-            for (std::size_t index = 0; index < kSettingCount; ++index)
-            {
-                if (s_lora.settings_dropdowns[index] != nullptr)
-                    lv_dropdown_set_selected(s_lora.settings_dropdowns[index], s_lora.saved_settings[index]);
-            }
-            updatePowerOptions();
-        }
-
-        void settingsApplyClicked(lv_event_t *)
-        {
-            for (std::size_t index = 0; index < kSettingCount; ++index)
-            {
-                if (s_lora.settings_dropdowns[index] != nullptr)
-                    s_lora.saved_settings[index] = lv_dropdown_get_selected(s_lora.settings_dropdowns[index]);
-            }
-            if (s_lora.frequency != nullptr && s_lora.settings_dropdowns[0] != nullptr)
-            {
-                char frequency[32]{};
-                lv_dropdown_get_selected_str(s_lora.settings_dropdowns[0], frequency, sizeof(frequency));
-                lv_label_set_text_fmt(s_lora.frequency, "%s  |  IDLE", frequency);
-            }
-            static const float frequencies[] = {433.0F, 868.0F, 915.0F, 2400.0F, 2450.0F};
-            static const float bandwidths[] = {125.0F, 250.0F, 500.0F};
-            static const uint8_t spreading[] = {7, 8, 9, 10, 11, 12};
-            static const uint8_t coding[] = {5, 6, 7, 8};
-            static const int8_t powers[] = {-9, -6, -3, 0, 3, 5, 10, 14, 17, 20, 22};
-            lora_control_config_t config{};
-            config.frequency_mhz = frequencies[s_lora.saved_settings[0]];
-            config.bandwidth_khz = bandwidths[s_lora.saved_settings[1]];
-            config.spreading_factor = spreading[s_lora.saved_settings[2]];
-            config.coding_rate = coding[s_lora.saved_settings[3]];
-            const std::size_t power_index = s_lora.saved_settings[0] >= 3
-                                                ? std::min<std::size_t>(s_lora.saved_settings[4], 5U)
-                                                : std::min<std::size_t>(s_lora.saved_settings[4], 10U);
-            config.output_power_dbm = powers[power_index];
-            config.preamble_length = 12;
-            config.crc_enabled = true;
-            (void)lora_control_apply_config(&config);
-            settingsCloseClicked(nullptr);
-            setStatus("Settings saved");
-        }
-
-        void loraEventTimer(lv_timer_t *)
-        {
-            lora_control_event_t event{};
-            while (lora_control_poll_event(&event))
-            {
-                if (event.type == LORA_CONTROL_EVENT_TX_DONE)
-                {
-                    char time[16]{};
-                    char power[24]{};
-                    formatMessageTime(time, sizeof(time));
-                    int output_power = 0;
-                    if (factory::services::board() != nullptr &&
-                        factory::services::board()->loraConfig() != nullptr)
-                        output_power = factory::services::board()->loraConfig()->output_power_dbm;
-                    std::snprintf(power, sizeof(power), "%d dBm", output_power);
-                    addMessage(true, event.payload, time, power);
-                    setStatus(s_lora.mode == LoraMode::timed ? "Timed transmit active" : "Transmit complete");
-                }
-                else if (event.type == LORA_CONTROL_EVENT_RX_PACKET)
-                {
-                    char time[16]{};
-                    char rssi[24]{};
-                    formatMessageTime(time, sizeof(time));
-                    std::snprintf(rssi, sizeof(rssi), "%d dBm", static_cast<int>(event.rssi_dbm));
-                    addMessage(false, event.payload, time, rssi);
-                    setStatus("Packet received");
-                }
-                else if (event.type == LORA_CONTROL_EVENT_ERROR)
-                    setStatus("LoRa radio error");
-            }
-        }
-
-        void createSettingsPanel(lv_obj_t *parent)
-        {
-            s_lora.settings_panel = lv_obj_create(parent);
-            if (s_lora.settings_panel == nullptr)
-                return;
-            lv_obj_set_size(s_lora.settings_panel, 440, 470);
-            lv_obj_center(s_lora.settings_panel);
-            stylePanel(s_lora.settings_panel, 28);
-            lv_obj_set_style_bg_grad(s_lora.settings_panel, nullptr, LV_PART_MAIN);
-            lv_obj_set_style_bg_color(s_lora.settings_panel, lv_color_hex(UI_BLACK), LV_PART_MAIN);
-            lv_obj_set_style_bg_opa(s_lora.settings_panel, LV_OPA_COVER, LV_PART_MAIN);
-            lv_obj_set_style_shadow_color(s_lora.settings_panel, lv_color_hex(UI_WIHTE), LV_PART_MAIN);
-            lv_obj_set_style_shadow_width(s_lora.settings_panel, 28, LV_PART_MAIN);
-            lv_obj_set_style_shadow_opa(s_lora.settings_panel, LV_OPA_10, LV_PART_MAIN);
-            lv_obj_add_flag(s_lora.settings_panel, LV_OBJ_FLAG_HIDDEN);
-
-            lv_obj_t *title = loraLabel(s_lora.settings_panel, "LoRa Settings",
-                                        &lv_font_montserrat_16, UI_WIHTE);
-            lv_obj_align(title, LV_ALIGN_TOP_LEFT, 28, 24);
-
-            struct SettingRow
-            {
-                const char *name;
-                const char *options;
-                lv_coord_t y;
-            };
-            constexpr SettingRow rows[kSettingCount] = {
-                {"Frequency", "433.000 MHz\n868.000 MHz\n915.000 MHz\n2400 MHz\n2450 MHz", 68},
-                {"Bandwidth", "125 kHz\n250 kHz\n500 kHz", 122},
-                {"Spreading", "SF7\nSF8\nSF9\nSF10\nSF11\nSF12", 176},
-                {"Coding rate", "4/5\n4/6\n4/7\n4/8", 230},
-                {"Power", "-9 dBm\n-6 dBm\n-3 dBm\n0 dBm\n3 dBm\n5 dBm\n10 dBm\n14 dBm\n17 dBm\n20 dBm\n22 dBm", 284},
-                {"TX interval", "1 s\n2 s\n3 s\n4 s\n5 s\n6 s\n7 s\n8 s\n9 s\n10 s", 338},
-            };
-            for (std::size_t index = 0; index < kSettingCount; ++index)
-            {
-                const SettingRow &row = rows[index];
-                lv_obj_t *name = loraLabel(s_lora.settings_panel, row.name,
-                                           &lv_font_montserrat_16, UI_GTAY);
-                lv_obj_set_width(name, 140);
-                lv_label_set_long_mode(name, LV_LABEL_LONG_DOT);
-                lv_obj_t *value = lv_dropdown_create(s_lora.settings_panel);
-                if (value == nullptr)
-                    continue;
-                s_lora.settings_dropdowns[index] = value;
-                if (index == 0)
-                    lv_obj_add_event_cb(value, frequencyChanged, LV_EVENT_VALUE_CHANGED, nullptr);
-                lv_dropdown_set_options_static(value, row.options);
-                lv_dropdown_set_selected(value, s_lora.saved_settings[index]);
-                lv_dropdown_set_dir(value, LV_DIR_BOTTOM);
-                stylePanel(value, 12);
-                lv_obj_set_size(value, 224, 42);
-                lv_obj_set_pos(value, 188, row.y);
-                lv_obj_align_to(name, value, LV_ALIGN_OUT_LEFT_MID, -20, 0);
-                lv_obj_set_style_text_font(value, &lv_font_montserrat_16, LV_PART_MAIN);
-                lv_obj_set_style_text_color(value, lv_color_hex(UI_WIHTE), LV_PART_MAIN);
-                lv_obj_set_style_bg_opa(value, LV_OPA_30, LV_STATE_PRESSED);
-                lv_obj_set_style_pad_left(value, 14, LV_PART_MAIN);
-                lv_obj_set_style_pad_right(value, 14, LV_PART_MAIN);
-                lv_obj_set_style_pad_top(value, 8, LV_PART_MAIN);
-
-                lv_obj_t *list = lv_dropdown_get_list(value);
-                if (list != nullptr)
-                {
-                    page_ui_apply_icon_style(list);
-                    lv_obj_set_style_radius(list, 12, LV_PART_MAIN);
-                    lv_obj_set_style_bg_grad(list, nullptr, LV_PART_MAIN);
-                    lv_obj_set_style_bg_color(list, lv_color_hex(UI_BLACK), LV_PART_MAIN);
-                    lv_obj_set_style_bg_opa(list, LV_OPA_COVER, LV_PART_MAIN);
-                    lv_obj_set_style_text_font(list, &lv_font_montserrat_16, LV_PART_MAIN);
-                    lv_obj_set_style_text_color(list, lv_color_hex(UI_WIHTE), LV_PART_MAIN);
-                    lv_obj_set_style_max_height(list, 160, LV_PART_MAIN);
-                    lv_obj_set_style_bg_color(list, lv_color_hex(UI_MAIN), LV_PART_SELECTED);
-                    lv_obj_set_style_bg_opa(list, LV_OPA_COVER, LV_PART_SELECTED);
-                    lv_obj_set_style_text_color(list, lv_color_hex(UI_WIHTE), LV_PART_SELECTED);
-                    lv_obj_set_style_bg_color(list, lv_color_hex(UI_GTAY), LV_PART_SCROLLBAR);
-                }
-            }
-
-            updatePowerOptions();
-
-            lv_obj_t *close = makeButton(s_lora.settings_panel, "Cancel", 112, 44,
-                                         settingsCloseClicked, nullptr);
-            if (close != nullptr)
-                lv_obj_align(close, LV_ALIGN_BOTTOM_LEFT, 28, -24);
-            lv_obj_t *apply = makeButton(s_lora.settings_panel, "Apply", 112, 44,
-                                         settingsApplyClicked, nullptr);
-            if (apply != nullptr)
-                lv_obj_align(apply, LV_ALIGN_BOTTOM_RIGHT, -28, -24);
-        }
-
-        void loraPageCreate(Page *page)
-        {
-            if (page == nullptr || page->root == nullptr)
-                return;
-            s_lora = LoraUi{};
-            s_lora.root = page->root;
-            if (factory::services::board() != nullptr &&
-                factory::services::board()->initializeLora() == ESP_OK)
-                lora_control_initialize();
-            ui_create_background(page->root);
-            lv_obj_set_style_pad_all(page->root, 0, LV_PART_MAIN);
-            lv_obj_set_style_border_width(page->root, 0, LV_PART_MAIN);
-            lv_obj_remove_flag(page->root, LV_OBJ_FLAG_SCROLLABLE);
-
-            lv_obj_t *heading = loraLabel(page->root, "LoRa",
-                                          &lv_font_montserrat_24, UI_WIHTE);
-            lv_obj_align(heading, LV_ALIGN_TOP_LEFT, kContentLeft, 104);
-            lv_obj_t *subtitle = loraLabel(page->root, "Wireless communication",
-                                           &lv_font_montserrat_16, UI_GTAY);
-            lv_obj_align(subtitle, LV_ALIGN_TOP_LEFT, kContentLeft, 136);
-
-            s_lora.settings = makeButton(page->root, LV_SYMBOL_SETTINGS, 56, 56,
-                                         settingsClicked, nullptr);
-            if (s_lora.settings != nullptr)
-                lv_obj_align(s_lora.settings, LV_ALIGN_TOP_RIGHT, -kContentLeft, 104);
-
-            lv_obj_t *status_panel = page_ui_container(page->root, kContentWidth, kStatusHeight);
-            if (status_panel != nullptr)
-            {
-                lv_obj_align(status_panel, LV_ALIGN_TOP_MID, 0, kStatusTop);
-                stylePanel(status_panel, 20);
-                s_lora.status = loraLabel(status_panel, "LoRa UI ready",
-                                          &lv_font_montserrat_16, UI_WIHTE);
-                lv_obj_set_width(s_lora.status, kContentWidth - 40);
-                lv_label_set_long_mode(s_lora.status, LV_LABEL_LONG_DOT);
-                lv_obj_align(s_lora.status, LV_ALIGN_TOP_LEFT, 20, 10);
-                s_lora.frequency = loraLabel(status_panel, "868.000 MHz  |  IDLE",
-                                             &lv_font_montserrat_14, UI_GTAY);
-                lv_obj_align(s_lora.frequency, LV_ALIGN_BOTTOM_LEFT, 20, -10);
-            }
-
-            s_lora.messages = page_ui_container(page->root, kContentWidth, kMessageHeight);
-            if (s_lora.messages != nullptr)
-            {
-                lv_obj_align(s_lora.messages, LV_ALIGN_TOP_MID, 0, kMessageTop);
-                stylePanel(s_lora.messages, 24);
-                lv_obj_add_flag(s_lora.messages, LV_OBJ_FLAG_SCROLLABLE);
-                lv_obj_set_scroll_dir(s_lora.messages, LV_DIR_VER);
-                lv_obj_set_style_pad_all(s_lora.messages, 0, LV_PART_MAIN);
-                s_lora.empty_message = loraLabel(s_lora.messages, "No messages",
-                                                 &lv_font_montserrat_16, UI_GTAY);
-                lv_obj_align(s_lora.empty_message, LV_ALIGN_CENTER, 0, -12);
-                lv_obj_t *hint = loraLabel(s_lora.messages, "Message history will appear here",
-                                           &lv_font_montserrat_16, UI_GTAY);
-                s_lora.message_hint = hint;
-                lv_obj_align(hint, LV_ALIGN_CENTER, 0, 22);
-            }
-
-            s_lora.input = lv_textarea_create(page->root);
-            if (s_lora.input != nullptr)
-            {
-                lv_textarea_set_one_line(s_lora.input, true);
-                lv_textarea_set_placeholder_text(s_lora.input, "Enter a LoRa message");
-                stylePanel(s_lora.input, 18);
-                lv_obj_set_style_text_color(s_lora.input, lv_color_hex(UI_WIHTE), LV_PART_MAIN);
-                lv_obj_set_style_text_font(s_lora.input, &lv_font_montserrat_16, LV_PART_MAIN);
-                lv_obj_set_style_pad_left(s_lora.input, 18, LV_PART_MAIN);
-                lv_obj_set_style_pad_right(s_lora.input, 18, LV_PART_MAIN);
-                lv_obj_set_style_pad_top(s_lora.input, 12, LV_PART_MAIN);
-                lv_obj_set_style_pad_bottom(s_lora.input, 12, LV_PART_MAIN);
-                // Set the final size after one-line mode and font/padding changes.
-                lv_obj_set_size(s_lora.input, kInputWidth, kInputHeight);
-                lv_obj_set_pos(s_lora.input, kContentLeft, kInputTop);
-                lv_obj_add_flag(s_lora.input, LV_OBJ_FLAG_CLICKABLE);
-                lv_obj_add_event_cb(s_lora.input, keyboardShow, LV_EVENT_CLICKED, nullptr);
-                lv_obj_add_event_cb(s_lora.input, keyboardShow, LV_EVENT_PRESSED, nullptr);
-                lv_obj_add_event_cb(s_lora.input, keyboardShow, LV_EVENT_RELEASED, nullptr);
-                lv_obj_add_event_cb(s_lora.input, keyboardShow, LV_EVENT_FOCUSED, nullptr);
-            }
-
-            s_lora.send = makeButton(page->root, "Send", kSendWidth, kInputHeight,
-                                     sendClicked, nullptr);
-            if (s_lora.send != nullptr)
-                lv_obj_set_pos(s_lora.send, kContentLeft + kInputWidth + kRowGap, kInputTop);
-
-            s_lora.keyboard = lv_keyboard_create(page->root);
-            if (s_lora.keyboard != nullptr)
-            {
-                lv_obj_add_flag(s_lora.keyboard, LV_OBJ_FLAG_FLOATING);
-                lv_obj_remove_flag(s_lora.keyboard, LV_OBJ_FLAG_SCROLL_CHAIN);
-                const lv_style_selector_t keyboard_pressed = static_cast<lv_style_selector_t>(
-                    static_cast<uint32_t>(LV_PART_ITEMS) |
-                    static_cast<uint32_t>(LV_STATE_PRESSED));
-                lv_obj_set_size(s_lora.keyboard, 560, 220);
-                lv_obj_align(s_lora.keyboard, LV_ALIGN_CENTER, 0, 90);
-                lv_obj_set_style_bg_color(s_lora.keyboard, lv_color_hex(0x0d0d0d), LV_PART_MAIN);
-                lv_obj_set_style_bg_opa(s_lora.keyboard, LV_OPA_COVER, LV_PART_MAIN);
-                lv_obj_set_style_bg_color(s_lora.keyboard, lv_color_hex(UI_BLACK), LV_PART_ITEMS);
-                lv_obj_set_style_bg_opa(s_lora.keyboard, LV_OPA_40, keyboard_pressed);
-                lv_obj_set_style_text_color(s_lora.keyboard, lv_color_hex(UI_WIHTE), LV_PART_ITEMS);
-                lv_obj_set_style_text_font(s_lora.keyboard, &lv_font_montserrat_14, LV_PART_ITEMS);
-                lv_obj_set_style_border_width(s_lora.keyboard, 0, LV_PART_ITEMS);
-                lv_obj_set_style_radius(s_lora.keyboard, 0, LV_PART_ITEMS);
-                lv_obj_add_event_cb(s_lora.keyboard, keyboardEvent, LV_EVENT_READY, nullptr);
-                lv_obj_add_event_cb(s_lora.keyboard, keyboardEvent, LV_EVENT_CANCEL, nullptr);
-                lv_obj_add_flag(s_lora.keyboard, LV_OBJ_FLAG_HIDDEN);
-            }
-
-            s_lora.timed = makeButton(page->root, "Timed", kModeButtonWidth,
-                                      kModeButtonHeight, modeClicked,
-                                      reinterpret_cast<void *>(static_cast<std::uintptr_t>(LoraMode::timed)));
-            if (s_lora.timed != nullptr)
-                lv_obj_align(s_lora.timed, LV_ALIGN_TOP_MID, -(kModeButtonWidth + kRowGap) / 2, kModeTop);
-            s_lora.receive = makeButton(page->root, "Receive", kModeButtonWidth,
-                                        kModeButtonHeight, modeClicked,
-                                        reinterpret_cast<void *>(static_cast<std::uintptr_t>(LoraMode::receive)));
-            if (s_lora.receive != nullptr)
-                lv_obj_align(s_lora.receive, LV_ALIGN_TOP_MID, (kModeButtonWidth + kRowGap) / 2, kModeTop);
-            updateModeButtons();
-            createSettingsPanel(page->root);
-            loadSettingsFromRadioConfig();
-            s_lora.event_timer = lv_timer_create(loraEventTimer, 100, nullptr);
-        }
-
-        void loraPageDestroy(Page *)
-        {
-            (void)lora_control_set_idle();
-            lora_control_deinitialize();
-            if (factory::services::board() != nullptr)
-                (void)factory::services::board()->deinitializeLora();
-            if (s_lora.event_timer != nullptr)
-                lv_timer_del(s_lora.event_timer);
-            s_lora = LoraUi{};
-        }
-
-        void loraPageLeave(Page *)
-        {
-            (void)ui_page_destroy(PAGE_LORA);
-        }
-    } // namespace
-
-    void registerLoraPage()
-    {
-        Page page{};
-        page.id = PAGE_LORA;
-        page.name = "lora";
-        page.on_create = loraPageCreate;
-        page.on_destroy = loraPageDestroy;
-        page.on_leave = loraPageLeave;
-        page.on_gesture = page_ui_back_gesture;
-        (void)ui_page_register(&page);
+void closeConfig(lv_event_t *e) {
+  if (lv_event_get_code(e) != LV_EVENT_CLICKED || !s_config) return;
+  for (auto *dropdown : s_dropdowns)
+    if (dropdown && lv_dropdown_is_open(dropdown)) lv_dropdown_close(dropdown);
+  lv_obj_add_flag(s_config, LV_OBJ_FLAG_HIDDEN);
+}
+size_t nearestFrequency(float value) {
+  size_t best = 0;
+  float distance = value > kFrequencies[0] ? value - kFrequencies[0]
+                                           : kFrequencies[0] - value;
+  for (size_t i = 1; i < 5; ++i) {
+    const float candidate = value > kFrequencies[i] ? value - kFrequencies[i]
+                                                     : kFrequencies[i] - value;
+    if (candidate < distance) { best = i; distance = candidate; }
+  }
+  return best;
+}
+void updatePowerOptions(uint16_t selected = 0) {
+  if (!s_dropdowns[0] || !s_dropdowns[4]) return;
+  const bool high_band = lv_dropdown_get_selected(s_dropdowns[0]) >= 3;
+  lv_dropdown_set_options_static(s_dropdowns[4], high_band ? kHighPowerOptions
+                                                           : kLowPowerOptions);
+  const uint16_t count = high_band ? 6 : 11;
+  lv_dropdown_set_selected(s_dropdowns[4], selected < count ? selected : count - 1);
+}
+void frequencyChanged(lv_event_t *e) {
+  if (lv_event_get_code(e) == LV_EVENT_VALUE_CHANGED) updatePowerOptions();
+}
+void populateDropdowns(const lora_control_config_t &config) {
+  if (!s_dropdowns[0]) return;
+  lv_dropdown_set_selected(s_dropdowns[0], static_cast<uint16_t>(nearestFrequency(config.frequency_mhz)));
+  size_t bandwidth = 0, spreading = 0, coding = 0;
+  for (size_t i = 0; i < 3; ++i) if (kBandwidths[i] == config.bandwidth_khz) bandwidth = i;
+  for (size_t i = 0; i < 6; ++i) if (kSpreadingFactors[i] == config.spreading_factor) spreading = i;
+  for (size_t i = 0; i < 4; ++i) if (kCodingRates[i] == config.coding_rate) coding = i;
+  lv_dropdown_set_selected(s_dropdowns[1], static_cast<uint16_t>(bandwidth));
+  lv_dropdown_set_selected(s_dropdowns[2], static_cast<uint16_t>(spreading));
+  lv_dropdown_set_selected(s_dropdowns[3], static_cast<uint16_t>(coding));
+  const bool high_band = nearestFrequency(config.frequency_mhz) >= 3;
+  const int8_t *powers = high_band ? kHighBandPowers : kLowBandPowers;
+  const size_t count = high_band ? 6 : 11;
+  size_t power = count - 1;
+  for (size_t i = 0; i < count; ++i) if (powers[i] == config.output_power_dbm) power = i;
+  updatePowerOptions(static_cast<uint16_t>(power));
+}
+void showConfig(const lora_control_config_t &config) {
+  char frequency[32], bandwidth[32], spreading[16], coding[16], power[24];
+  std::snprintf(frequency, sizeof(frequency), "%.1f MHz", config.frequency_mhz);
+  std::snprintf(bandwidth, sizeof(bandwidth), "%.0f kHz", config.bandwidth_khz);
+  std::snprintf(spreading, sizeof(spreading), "SF%u", static_cast<unsigned>(config.spreading_factor));
+  std::snprintf(coding, sizeof(coding), "4/%u", static_cast<unsigned>(config.coding_rate));
+  std::snprintf(power, sizeof(power), "%+d dBm", config.output_power_dbm);
+  if (s_frequency) lv_label_set_text(s_frequency, frequency);
+  if (s_summary) lv_label_set_text_fmt(s_summary, "%s  |  %s  |  %s  |  %s", bandwidth, spreading, coding, power);
+}
+void applyConfig(lv_event_t *e) {
+  if (lv_event_get_code(e) != LV_EVENT_CLICKED || !s_dropdowns[0]) return;
+  const auto *board = factory::services::board();
+  const auto *current = board ? board->loraConfig() : nullptr;
+  if (!current) {
+    if (s_status) lv_label_set_text(s_status, "LoRa unavailable");
+    return;
+  }
+  const bool high_band = lv_dropdown_get_selected(s_dropdowns[0]) >= 3;
+  const int8_t *powers = high_band ? kHighBandPowers : kLowBandPowers;
+  lora_control_config_t config{
+      .frequency_mhz = kFrequencies[lv_dropdown_get_selected(s_dropdowns[0])],
+      .bandwidth_khz = kBandwidths[lv_dropdown_get_selected(s_dropdowns[1])],
+      .spreading_factor = kSpreadingFactors[lv_dropdown_get_selected(s_dropdowns[2])],
+      .coding_rate = kCodingRates[lv_dropdown_get_selected(s_dropdowns[3])],
+      .output_power_dbm = powers[lv_dropdown_get_selected(s_dropdowns[4])],
+      .preamble_length = current->preamble_length,
+      .crc_enabled = current->crc_enabled,
+  };
+  if (lora_control_apply_config(&config)) {
+    if (s_status) lv_label_set_text(s_status, "Applying configuration...");
+  } else if (s_status) {
+    lv_label_set_text(s_status, "Configuration request failed");
+  }
+}
+void createDropdown(lv_obj_t *row, size_t index, const char *options) {
+  static const char *labels[] = {"Frequency", "Bandwidth", "Spreading factor", "Coding rate", "Transmit power"};
+  lv_obj_t *name = page_ui_label(row, labels[index], &lv_font_Inter_18pt_Regular_16, BG_COLOR_WHITE);
+  lv_obj_set_pos(name, 12, 16);
+  lv_obj_set_width(name, 190);
+  lv_obj_t *dropdown = lv_dropdown_create(row);
+  s_dropdowns[index] = dropdown;
+  lv_dropdown_set_options_static(dropdown, options);
+  lv_obj_set_size(dropdown, 220, 44);
+  lv_obj_set_pos(dropdown, 210, 6);
+  lv_obj_set_style_bg_color(dropdown, lv_color_hex(BG_COLOR_CARD_GRADIENT), LV_PART_MAIN);
+  lv_obj_set_style_bg_opa(dropdown, LV_OPA_COVER, LV_PART_MAIN);
+  lv_obj_set_style_text_color(dropdown, lv_color_hex(BG_COLOR_WHITE), LV_PART_MAIN);
+  lv_obj_set_style_border_color(dropdown, lv_color_hex(BG_COLOR_WHITE), LV_PART_MAIN);
+  lv_obj_set_style_border_opa(dropdown, LV_OPA_30, LV_PART_MAIN);
+  lv_obj_set_style_border_width(dropdown, 1, LV_PART_MAIN);
+  lv_obj_set_style_radius(dropdown, 10, LV_PART_MAIN);
+  lv_obj_set_style_text_font(dropdown, &lv_font_Inter_18pt_Regular_16, LV_PART_MAIN);
+  lv_obj_t *options_list = lv_dropdown_get_list(dropdown);
+  lv_obj_set_style_bg_color(options_list, lv_color_hex(BG_COLOR_CARD_GRADIENT), 0);
+  lv_obj_set_style_text_color(options_list, lv_color_hex(BG_COLOR_WHITE), 0);
+  lv_obj_set_style_text_font(options_list, &lv_font_Inter_18pt_Regular_16, 0);
+  lv_obj_set_style_max_height(options_list, 176, 0);
+  lv_obj_set_style_radius(options_list, 14, 0);
+  if (index == 0) lv_obj_add_event_cb(dropdown, frequencyChanged, LV_EVENT_VALUE_CHANGED, nullptr);
+}
+void createConfig(lv_obj_t *root) {
+  lv_obj_t *list = nullptr;
+  s_config = page_ui_list_overlay(root, "LoRa settings", closeConfig, &list);
+  if (!s_config || !list) return;
+  const char *options[] = {kFrequencyOptions, kBandwidthOptions, kSpreadingOptions, kCodingOptions, kLowPowerOptions};
+  for (size_t i = 0; i < 5; ++i) {
+    lv_obj_t *row = page_ui_list_row(list, 454, 52);
+    lv_obj_set_pos(row, 0, static_cast<lv_coord_t>(i * 54));
+    createDropdown(row, i, options[i]);
+  }
+  lv_obj_t *apply = page_ui_list_row(lv_obj_get_parent(list), 454, 48);
+  lv_obj_set_pos(apply, 20, 356);
+  lv_obj_add_event_cb(apply, applyConfig, LV_EVENT_CLICKED, nullptr);
+  lv_obj_center(page_ui_label(apply, "Apply", &lv_font_Inter_18pt_Regular_20, BG_COLOR_WHITE));
+}
+void openConfig(lv_event_t *e) {
+  if (lv_event_get_code(e) != LV_EVENT_CLICKED || !s_config) return;
+  const auto *board = factory::services::board();
+  const auto *config = board ? board->loraConfig() : nullptr;
+  if (config) {
+    lora_control_config_t current{config->frequency_mhz, config->bandwidth_khz,
+        config->spreading_factor, config->coding_rate, config->output_power_dbm,
+        config->preamble_length, config->crc_enabled};
+    populateDropdowns(current);
+  }
+  lv_obj_clear_flag(s_config, LV_OBJ_FLAG_HIDDEN);
+}
+void refreshConfig() {
+  const auto *board = factory::services::board();
+  const auto *config = board != nullptr ? board->loraConfig() : nullptr;
+  if (config == nullptr) {
+    if (s_frequency) lv_label_set_text(s_frequency, "LoRa unavailable");
+    if (s_summary) lv_label_set_text(s_summary, "Current configuration unavailable");
+    return;
+  }
+  lora_control_config_t current{config->frequency_mhz, config->bandwidth_khz,
+      config->spreading_factor, config->coding_rate, config->output_power_dbm,
+      config->preamble_length, config->crc_enabled};
+  showConfig(current);
+  populateDropdowns(current);
+}
+void eventTimer(lv_timer_t *) {
+  lora_control_event_t event{};
+  bool log_changed = false;
+  while (lora_control_poll_event(&event)) {
+    switch (event.type) {
+    case LORA_CONTROL_EVENT_TX_DONE:
+      if (s_status) lv_label_set_text(s_status, s_timed_mode ? "Transmitted | receiving" : "Transmitted");
+      appendLog(event);
+      log_changed = true;
+      break;
+    case LORA_CONTROL_EVENT_RX_PACKET:
+      if (s_status) lv_label_set_text(s_status, s_timed_mode ? "Timed transmit | receiving" : "Receiving");
+      appendLog(event);
+      log_changed = true;
+      break;
+    case LORA_CONTROL_EVENT_CONFIG_APPLIED:
+      showConfig(event.config);
+      populateDropdowns(event.config);
+      if (s_config) lv_obj_add_flag(s_config, LV_OBJ_FLAG_HIDDEN);
+      if (s_status) lv_label_set_text(s_status, s_timed_mode ? "Timed transmit | receiving" : "Receiving");
+      break;
+    case LORA_CONTROL_EVENT_ERROR:
+      if (s_status) lv_label_set_text_fmt(s_status, "LoRa error: %s", event.payload);
+      break;
     }
-} // namespace factory::ui
+  }
+  if (log_changed) {
+    lv_obj_update_layout(s_log_view);
+    lv_obj_scroll_to_y(s_log_view, LV_COORD_MAX, LV_ANIM_OFF);
+  }
+}
+void sendClicked(lv_event_t *e) {
+  if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
+  if (s_timed_mode) {
+    const bool stopped = lora_control_set_idle();
+    const bool receiving = lora_control_start_receive();
+    if (!stopped || !receiving) {
+      if (s_status) lv_label_set_text(s_status, "Unable to stop transmit");
+      return;
+    }
+    s_timed_mode = false;
+    updateSendButton();
+    if (s_status) lv_label_set_text(s_status, "Receiving");
+    return;
+  }
+  if (!lora_control_start_timed(1000)) {
+    if (s_status) lv_label_set_text(s_status, "Unable to start timed transmit");
+    return;
+  }
+  s_timed_mode = true;
+  updateSendButton();
+  if (s_status) lv_label_set_text(s_status, "Timed transmit | receiving");
+}
+void loraCreate(Page *page) {
+  if (!page || !page->root)
+    return;
+  s_config = nullptr;
+  s_frequency = nullptr;
+  s_summary = nullptr;
+  s_status = nullptr;
+  s_log_empty = nullptr;
+  s_log_view = nullptr;
+  s_send_image = nullptr;
+  s_transmit_icon = nullptr;
+  s_timed_mode = false;
+  s_event_timer = nullptr;
+  s_log_next = 0;
+  for (auto &entry : s_log_rows) entry = {};
+  for (auto &dropdown : s_dropdowns) dropdown = nullptr;
+  lv_obj_t *r = page->root;
+  lv_obj_remove_style_all(r);
+  lv_obj_set_size(r, 720, 720);
+  page_ui_init_app(page);
+  loraText(r, "LoRa", &lv_font_Inter_18pt_ExtraBold_36, 170, 38, 380);
+  s_frequency = loraText(r, "--", &lv_font_Inter_18pt_ExtraBold_24, 180, 92, 360);
+  s_summary = loraText(r, "--", &lv_font_Inter_18pt_Regular_16, 125, 130,
+                       470, LV_OPA_80);
+  createLog(r);
 
-extern "C" void lora_page_register(void)
-{
-    factory::ui::registerLoraPage();
+  lv_obj_t *settings =
+      page_ui_icon_button(r, "", 96, 96, openConfig, nullptr);
+  lv_obj_set_pos(settings, 246, 558);
+  lv_obj_set_style_radius(settings, LV_RADIUS_CIRCLE, 0);
+  lv_obj_set_style_bg_color(settings, lv_color_hex(BG_COLOR_WHITE), 0);
+  lv_obj_set_style_text_color(settings, lv_color_hex(TEXT_COLOR_LORA), 0);
+  lv_obj_t *settings_icon = lv_image_create(settings);
+  lv_image_set_src(settings_icon, &set);
+  lv_obj_center(settings_icon);
+  lv_obj_t *send_button =
+      page_ui_icon_button(r, "", 96, 96, sendClicked, nullptr);
+  lv_obj_set_pos(send_button, 378, 558);
+  lv_obj_set_style_radius(send_button, LV_RADIUS_CIRCLE, 0);
+  lv_obj_set_style_bg_color(send_button, lv_color_hex(BG_COLOR_WHITE), 0);
+  s_send_image = lv_image_create(send_button);
+  lv_image_set_src(s_send_image, &send);
+  lv_obj_center(s_send_image);
+  s_transmit_icon = page_ui_panel(send_button, 0, 0, 36, 36, BG_COLOR_RED);
+  lv_obj_set_style_radius(s_transmit_icon, LV_RADIUS_CIRCLE, 0);
+  lv_obj_remove_flag(s_transmit_icon, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_center(s_transmit_icon);
+  updateSendButton();
+  createConfig(r);
+  refreshConfig();
+  s_event_timer = lv_timer_create(eventTimer, 100, nullptr);
+  if (lora_control_start_receive()) {
+    lv_label_set_text(s_status, "Receiving");
+  } else {
+    lv_label_set_text(s_status, "Receiver unavailable");
+  }
+}
+void loraDestroy(Page *) {
+  if (s_event_timer) lv_timer_delete(s_event_timer);
+  s_event_timer = nullptr;
+  s_config = nullptr;
+  s_status = nullptr;
+  s_log_empty = nullptr;
+  for (auto &entry : s_log_rows) entry = {};
+  s_log_view = nullptr;
+  s_send_image = nullptr;
+  s_transmit_icon = nullptr;
+  for (auto &dropdown : s_dropdowns) dropdown = nullptr;
+}
+void loraLeave(Page *) {
+  (void)lora_control_sleep();
+  (void)ui_page_destroy(PAGE_LORA);
+}
+} // namespace
+} // namespace factory::ui
+extern "C" void lora_page_register(void) {
+  Page p{};
+  p.id = PAGE_LORA;
+  p.name = "lora";
+  p.on_create = factory::ui::loraCreate;
+  p.on_destroy = factory::ui::loraDestroy;
+  p.on_leave = factory::ui::loraLeave;
+  p.on_gesture = page_ui_back_gesture;
+  (void)ui_page_register(&p);
 }

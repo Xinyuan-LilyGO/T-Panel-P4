@@ -1,0 +1,19 @@
+#pragma once
+
+#include "lvgl.h"
+
+LV_FONT_DECLARE(lv_font_Inter_18pt_ExtraBold_24);
+LV_FONT_DECLARE(lv_font_Inter_18pt_ExtraBold_36);
+LV_FONT_DECLARE(lv_font_Inter_18pt_ExtraBold_48);
+LV_FONT_DECLARE(lv_font_Inter_18pt_ExtraBold_64);
+LV_FONT_DECLARE(lv_font_Inter_18pt_ExtraBold_72);
+LV_FONT_DECLARE(lv_font_Inter_18pt_ExtraBold_112);
+LV_FONT_DECLARE(lv_font_Inter_18pt_Regular_16);
+LV_FONT_DECLARE(lv_font_Inter_18pt_Regular_20);
+LV_FONT_DECLARE(lv_font_Inter_18pt_Regular_24);
+LV_FONT_DECLARE(lv_font_Inter_18pt_Regular_28);
+LV_FONT_DECLARE(lv_font_Inter_18pt_Regular_32);
+LV_FONT_DECLARE(lv_font_Inter_18pt_Regular_36);
+LV_FONT_DECLARE(lv_font_Inter_18pt_Thin_16);
+LV_FONT_DECLARE(lv_font_Inter_18pt_Thin_20);
+LV_FONT_DECLARE(lv_font_Inter_18pt_Thin_24);

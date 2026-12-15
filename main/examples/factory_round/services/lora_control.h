@@ -43,6 +43,7 @@ bool lora_control_is_ready(void);
 void lora_control_initialize(void);
 void lora_control_deinitialize(void);
 bool lora_control_set_idle(void);
+bool lora_control_sleep(void);
 bool lora_control_send(const char *payload);
 bool lora_control_start_timed(uint32_t interval_ms);
 bool lora_control_start_receive(void);

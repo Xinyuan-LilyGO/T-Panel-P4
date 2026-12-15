@@ -2,107 +2,130 @@
 #include "service_context.hpp"
 
 #include <bsp/api/board.hpp>
+#include <cerrno>
+#include <charconv>
 #include <cmath>
-#include <atomic>
-#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
+#include <ctime>
+#include <dirent.h>
+#include <fcntl.h>
+#include <strings.h>
+#include <unistd.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include <esp_timer.h>
 #include <esp_heap_caps.h>
 #include <esp_log.h>
+#include <sys/stat.h>
 
 namespace
 {
 #define s_board (factory::services::board())
     constexpr std::size_t kFrames = 256U;
     constexpr float kDbFloor = -60.0F;
-    constexpr std::size_t kChunkBytes = 2048U;
-    constexpr std::size_t kRecordCacheBytes = 2U * 1024U * 1024U;
-    constexpr float kPlaybackTargetRms = 8192.0F; // About -12 dBFS before output volume.
-    constexpr float kPlaybackMaxGain = 32.0F;     // Bound noise amplification to +30 dB.
-    constexpr float kPlaybackLimit = 26000.0F;
-    constexpr std::size_t kNoiseBins = 128U;
-    constexpr float kNoiseBinWidth = 8.0F;
-    constexpr float kGateFloor = 0.02F;
+    constexpr float kWaveformCeilingDb = -6.0F;
+    constexpr std::size_t kWaveformSize = 64U;
+    constexpr char kRecordDirectory[] = "/sdcard/record";
+    constexpr std::size_t kChunkBytes = 4096U;
+    constexpr std::size_t kFileBufferBytes = 32U * 1024U;
+    constexpr unsigned kSdWriteRetries = 4U;
     constexpr char kTag[] = "round_recorder";
-    std::uint32_t s_peak{};
-    std::atomic<bool> s_record_stop{false};
-    std::atomic<bool> s_recording{false};
-    std::atomic<bool> s_record_paused{false};
+    // A recording without an SD card is kept in PSRAM only.  Keep this hard
+    // limit explicit so a long take cannot consume the rest of the heap.
+    constexpr std::size_t kRecordCacheBytes = 2U * 1024U * 1024U;
+    volatile bool s_record_stop{};
+    volatile bool s_recording{};
+    volatile bool s_record_paused{};
+    TaskHandle_t s_record_task{};
     std::uint8_t *s_record_cache{};
-    std::atomic<std::size_t> s_record_bytes{0};
-    std::atomic<bool> s_record_playing{false};
-    std::atomic<bool> s_play_stop{false};
-    std::atomic<std::uint8_t> s_record_level{0};
-    volatile std::uint8_t s_record_waveform[64]{};
+    volatile std::size_t s_record_bytes{};
+    volatile bool s_record_playing{};
+    volatile bool s_play_stop{};
+    TaskHandle_t s_play_task{};
+    FILE *s_record_file{};
+    bool s_record_to_sd{};
+    // The allocation may survive between takes, so keep the storage kind
+    // explicit and never expose stale PSRAM data as a new SD recording.
+    bool s_cached_recording{};
+    bool s_record_storage_error{};
+    volatile std::uint8_t s_record_level{};
+    volatile std::uint8_t s_record_waveform[kWaveformSize]{};
+    std::int64_t s_record_started_us{};
+    std::int64_t s_record_pause_started_us{};
+    std::int64_t s_record_paused_us{};
+    std::uint32_t s_record_duration_ms{};
     char s_latest_path[192]{};
-    unsigned s_generation{};
-    std::uint32_t s_checksum{};
-    std::uint32_t s_cache_peak{};
-    std::uint64_t s_cache_energy[2]{};
-    std::uint32_t s_noise_histogram[kNoiseBins]{};
-    std::uint32_t s_noise_blocks{};
+    char s_record_date[9]{};
 
-    float recordingNoiseFloor()
+    void put_le16(std::uint8_t *data, std::uint16_t value)
     {
-        // The quietest fifth of recorded blocks estimates the background floor;
-        // unlike a fixed threshold, this follows microphone gain and room noise.
-        const std::uint32_t rank = std::max<std::uint32_t>(1U, (s_noise_blocks + 4U) / 5U);
-        std::uint32_t count = 0U;
-        for (std::size_t bin = 0; bin < kNoiseBins; ++bin)
+        data[0] = static_cast<std::uint8_t>(value);
+        data[1] = static_cast<std::uint8_t>(value >> 8U);
+    }
+
+    void put_le32(std::uint8_t *data, std::uint32_t value)
+    {
+        data[0] = static_cast<std::uint8_t>(value);
+        data[1] = static_cast<std::uint8_t>(value >> 8U);
+        data[2] = static_cast<std::uint8_t>(value >> 16U);
+        data[3] = static_cast<std::uint8_t>(value >> 24U);
+    }
+
+    bool flush_record_file(FILE *file)
+    {
+        if (file == nullptr)
+            return false;
+        for (unsigned attempt = 0U; attempt <= kSdWriteRetries; ++attempt)
         {
-            count += s_noise_histogram[bin];
-            if (count >= rank)
-                return std::clamp((bin + 0.5F) * kNoiseBinWidth, 8.0F, 128.0F);
+            if (std::fflush(file) == 0)
+                return true;
+            std::clearerr(file);
+            if (attempt != kSdWriteRetries)
+                vTaskDelay(pdMS_TO_TICKS(25U));
         }
-        return 8.0F;
+        ESP_LOGE(kTag, "SD recording flush failed after %u retries",
+                 static_cast<unsigned>(kSdWriteRetries));
+        return false;
     }
 
-    float blockRms(const std::uint64_t (&energy)[2], std::size_t frames)
+    bool write_wav_header(FILE *file, std::uint32_t data_bytes)
     {
-        return static_cast<float>(std::sqrt(static_cast<double>(std::max(energy[0], energy[1])) /
-                                             static_cast<double>(std::max<std::size_t>(1U, frames))));
+        if (file == nullptr)
+            return false;
+        std::uint8_t header[44]{};
+        std::memcpy(header, "RIFF", 4);
+        put_le32(header + 4, 36U + data_bytes);
+        std::memcpy(header + 8, "WAVEfmt ", 8);
+        put_le32(header + 16, 16U);
+        put_le16(header + 20, 1U);
+        put_le16(header + 22, 2U);
+        put_le32(header + 24, 48000U);
+        put_le32(header + 28, 192000U);
+        put_le16(header + 32, 4U);
+        put_le16(header + 34, 16U);
+        std::memcpy(header + 36, "data", 4);
+        put_le32(header + 40, data_bytes);
+        if (std::fseek(file, 0, SEEK_SET) != 0 ||
+            std::fwrite(header, 1, sizeof(header), file) != sizeof(header))
+            return false;
+        return flush_record_file(file);
     }
 
-    float limitPlaybackSample(float sample)
+    // Map the raw peak before integer percent rounding loses quiet speech.
+    std::uint8_t waveform_level(std::int32_t peak)
     {
-        const float magnitude = std::fabs(sample);
-        if (magnitude <= kPlaybackLimit)
-            return sample;
-        // Soft knee: preserve quiet speech and compress peaks without int16 wrap.
-        constexpr float headroom = 32767.0F - kPlaybackLimit;
-        const float excess = magnitude - kPlaybackLimit;
-        return std::copysign(kPlaybackLimit + headroom * excess / (headroom + excess), sample);
+        if (peak == 0)
+            return 0U;
+        const float db = 20.0F * std::log10(static_cast<float>(peak) / 32768.0F);
+        if (db <= kDbFloor)
+            return 0U;
+        if (db >= kWaveformCeilingDb)
+            return 100U;
+        return static_cast<std::uint8_t>(
+            (db - kDbFloor) * 100.0F / (kWaveformCeilingDb - kDbFloor) + 0.5F);
     }
-
-    // Flush more than one complete TX DMA ring before unmuting or ending playback.
-    bool flush_output()
-    {
-        return s_board->drainAudio() == ESP_OK;
-    }
-
-    struct SpeechFilter
-    {
-        float previous_input[2]{};
-        float high_pass[2]{};
-        float low_pass[2]{};
-
-        void apply(std::int16_t *samples, std::size_t count)
-        {
-            // 80 Hz high-pass removes DC/rumble; 8 kHz low-pass reduces hiss.
-            for (std::size_t i = 0; i < count; ++i)
-            {
-                const std::size_t channel = i % 2U;
-                const float input = samples[i];
-                high_pass[channel] = 0.9896F * (high_pass[channel] + input - previous_input[channel]);
-                previous_input[channel] = input;
-                low_pass[channel] += 0.5115F * (high_pass[channel] - low_pass[channel]);
-                samples[i] = static_cast<std::int16_t>(std::clamp(low_pass[channel], -32768.0F, 32767.0F));
-            }
-        }
-    };
 
     void update_waveform(const std::uint8_t *buffer, std::size_t bytes_read)
     {
@@ -115,202 +138,232 @@ namespace
             if (value > peak)
                 peak = value;
         }
-        s_peak = static_cast<std::uint32_t>(peak);
-        // Linear full-scale percentages truncate quiet microphone input to zero.
-        // Map real PCM peaks from -60 to -6 dBFS onto the visible envelope.
-        const float db = peak > 0 ? 20.0F * std::log10(static_cast<float>(peak) / 32768.0F) : -60.0F;
-        s_record_level = db <= -60.0F ? 0U : db >= -6.0F ? 100U
-            : static_cast<std::uint8_t>((db + 60.0F) * 100.0F / 54.0F);
-        for (std::size_t index = 0U; index < 63U; ++index)
+        s_record_level = static_cast<std::uint8_t>(peak > 32767 ? 100 : peak * 100 / 32768);
+        for (std::size_t index = 0U; index + 1U < kWaveformSize; ++index)
             s_record_waveform[index] = s_record_waveform[index + 1U];
-        s_record_waveform[63] = s_record_level;
+        s_record_waveform[kWaveformSize - 1U] = waveform_level(peak);
+    }
+
+    void capture_record_date(std::time_t now)
+    {
+        std::tm local{};
+        // Match the home screen's validity check before network time sync.
+        if (!localtime_r(&now, &local) || local.tm_year + 1900 < 2024 ||
+            std::strftime(s_record_date, sizeof(s_record_date), "%Y%m%d", &local) != 8)
+            std::strcpy(s_record_date, "00000000");
+    }
+
+    FILE *create_record_file(char (&path)[sizeof(s_latest_path)])
+    {
+        if (mkdir(kRecordDirectory, 0777) != 0 && errno != EEXIST)
+            return nullptr;
+
+        // Scan once per date, then advance the counter without reopening older files.
+        static char last_date[sizeof(s_record_date)]{};
+        static unsigned last_number{};
+        if (std::strcmp(last_date, s_record_date) != 0)
+        {
+            DIR *dir = opendir(kRecordDirectory);
+            if (!dir)
+                return nullptr;
+            unsigned highest = 0;
+            while (const dirent *entry = readdir(dir))
+            {
+                const char *name = entry->d_name;
+                if (std::strncmp(name, s_record_date, 8) != 0 || name[8] != '_')
+                    continue;
+                unsigned number{};
+                const auto parsed = std::from_chars(name + 9, name + std::strlen(name), number);
+                if (parsed.ec == std::errc{} && strcasecmp(parsed.ptr, ".wav") == 0 &&
+                    number > highest)
+                    highest = number;
+            }
+            closedir(dir);
+            last_number = highest;
+            std::strcpy(last_date, s_record_date);
+        }
+
+        while (last_number < UINT32_MAX)
+        {
+            std::snprintf(path, sizeof(path), "%s/%s_%03u.WAV",
+                          kRecordDirectory, s_record_date, last_number + 1U);
+            const int fd = open(path, O_RDWR | O_CREAT | O_EXCL, 0666);
+            if (fd < 0)
+            {
+                if (errno != EEXIST)
+                    return nullptr;
+                ++last_number;
+                continue;
+            }
+            FILE *file = fdopen(fd, "wb+");
+            if (!file)
+            {
+                close(fd);
+                std::remove(path);
+                return nullptr;
+            }
+            ++last_number;
+            return file;
+        }
+        return nullptr;
+    }
+
+    bool open_record_file()
+    {
+        char path[sizeof(s_latest_path)]{};
+        FILE *file = create_record_file(path);
+        if (!file)
+            return false;
+        // Coalesce PCM chunks into fewer FAT/SDMMC transactions.
+        (void)std::setvbuf(file, nullptr, _IOFBF, kFileBufferBytes);
+        if (!write_wav_header(file, 0U) || std::fseek(file, 0, SEEK_END) != 0)
+        {
+            std::fclose(file);
+            std::remove(path);
+            return false;
+        }
+        std::snprintf(s_latest_path, sizeof(s_latest_path), "%s", path);
+        s_record_file = file;
+        return true;
+    }
+
+    bool write_record_data(const std::uint8_t *data, std::size_t bytes)
+    {
+        if (s_record_file == nullptr || data == nullptr)
+            return false;
+        std::size_t offset = 0U;
+        unsigned retries = 0U;
+        while (offset < bytes)
+        {
+            const std::size_t written = std::fwrite(data + offset, 1U,
+                                                    bytes - offset,
+                                                    s_record_file);
+            if (written != 0U)
+            {
+                offset += written;
+                retries = 0U;
+                continue;
+            }
+            // A card can remain busy while completing an erase/program cycle.
+            // Retry only zero-byte writes; partial writes are accounted for
+            // above so they are never duplicated.
+            if (++retries > kSdWriteRetries)
+            {
+                ESP_LOGE(kTag, "SD recording write failed after %u bytes",
+                         static_cast<unsigned>(offset));
+                return false;
+            }
+            std::clearerr(s_record_file);
+            vTaskDelay(pdMS_TO_TICKS(25U));
+        }
+        return true;
+    }
+
+    void finish_record_file()
+    {
+        if (s_record_file == nullptr)
+            return;
+        bool valid = !s_record_storage_error && s_record_bytes != 0U &&
+                     s_record_bytes <= UINT32_MAX;
+        if (valid)
+            valid = write_wav_header(s_record_file,
+                                     static_cast<std::uint32_t>(s_record_bytes));
+        std::fclose(s_record_file);
+        s_record_file = nullptr;
+        if (!valid)
+        {
+            if (s_latest_path[0] != '\0')
+                (void)std::remove(s_latest_path);
+            s_latest_path[0] = '\0';
+        }
     }
 
     void record_task_entry(void *)
     {
-        std::int16_t samples[kChunkBytes / sizeof(std::int16_t)];
-        auto *buffer = reinterpret_cast<std::uint8_t *>(samples);
-        SpeechFilter filter{};
-        const auto config = s_board->audioConfig();
-        // RX can contain queued samples from the previous session even after disable/enable.
-        std::size_t discard_bytes = static_cast<std::size_t>(config.dma_descriptor_count + 2) *
-                                    config.dma_frames_per_descriptor * 4U;
-        std::size_t next_log_bytes = 192000U;
-        std::uint32_t interval_peak = 0U;
-        std::uint32_t raw_left_peak = 0U;
-        std::uint32_t raw_right_peak = 0U;
-        std::uint32_t clipped_left = 0U;
-        std::uint32_t clipped_right = 0U;
-        std::uint32_t raw_frames = 0U;
-        std::uint32_t checksum = 2166136261U;
-        while (!s_record_stop)
+        std::uint8_t buffer[kChunkBytes];
+        while (!s_record_stop && s_board != nullptr &&
+               (s_record_to_sd || s_record_cache != nullptr))
         {
+            if (s_record_paused)
+            {
+                vTaskDelay(pdMS_TO_TICKS(20U));
+                continue;
+            }
             std::size_t bytes_read = 0U;
-            const esp_err_t result = s_board->readAudio(samples, sizeof(samples), bytes_read, 100U);
-            if (result != ESP_OK && result != ESP_ERR_TIMEOUT)
-            {
-                ESP_LOGE(kTag, "Capture failed: %s", esp_err_to_name(result));
+            const esp_err_t result = s_board->readAudio(
+                buffer, sizeof(buffer), bytes_read, 100U);
+            if (result == ESP_ERR_TIMEOUT)
+                continue;
+            if (result != ESP_OK || bytes_read == 0U)
                 break;
-            }
-            bytes_read -= bytes_read % 4U;
-            if (bytes_read == 0U)
-                continue;
-            if (discard_bytes != 0U)
+            if (s_record_to_sd)
             {
-                discard_bytes -= std::min(discard_bytes, bytes_read);
-                continue;
+                if (!write_record_data(buffer, bytes_read))
+                {
+                    s_record_storage_error = true;
+                    break;
+                }
             }
-            if (s_record_paused || s_record_stop)
-                continue;
-            const std::size_t offset = s_record_bytes.load();
-            bytes_read = std::min(bytes_read, kRecordCacheBytes - offset);
-            for (std::size_t i = 0; i < bytes_read / sizeof(std::int16_t); i += 2U)
+            else
             {
-                const std::int32_t left = samples[i];
-                const std::int32_t right = samples[i + 1U];
-                raw_left_peak = std::max(raw_left_peak, static_cast<std::uint32_t>(left < 0 ? -left : left));
-                raw_right_peak = std::max(raw_right_peak, static_cast<std::uint32_t>(right < 0 ? -right : right));
-                if (left <= -32760 || left >= 32760)
-                    ++clipped_left;
-                if (right <= -32760 || right >= 32760)
-                    ++clipped_right;
-                ++raw_frames;
+                if (s_record_cache == nullptr ||
+                    s_record_bytes + bytes_read > kRecordCacheBytes)
+                    break;
+                std::memcpy(s_record_cache + s_record_bytes, buffer, bytes_read);
             }
-            filter.apply(samples, bytes_read / sizeof(std::int16_t));
-            // Measure the filtered PCM that will actually be replayed. Keep both
-            // channels separate so an unused/quiet microphone cannot double gain.
-            std::uint64_t block_energy[2]{};
-            for (std::size_t i = 0; i < bytes_read / sizeof(std::int16_t); ++i)
-            {
-                const std::int64_t sample = samples[i];
-                block_energy[i % 2U] += static_cast<std::uint64_t>(sample * sample);
-            }
-            s_cache_energy[0] += block_energy[0];
-            s_cache_energy[1] += block_energy[1];
-            const std::size_t noise_bin = std::min(kNoiseBins - 1U, static_cast<std::size_t>(
-                blockRms(block_energy, bytes_read / 4U) / kNoiseBinWidth));
-            ++s_noise_histogram[noise_bin];
-            ++s_noise_blocks;
-            std::memcpy(s_record_cache + offset, samples, bytes_read);
-            for (std::size_t i = 0; i < bytes_read; ++i)
-                checksum = (checksum ^ buffer[i]) * 16777619U;
-            s_record_bytes.store(offset + bytes_read);
+            s_record_bytes += bytes_read;
             update_waveform(buffer, bytes_read);
-            s_cache_peak = std::max(s_cache_peak, s_peak);
-            interval_peak = std::max(interval_peak, s_peak);
-            if (s_record_bytes >= next_log_bytes)
-            {
-                ESP_LOGI(kTag, "Recording #%u: bytes=%u raw_L=%lu raw_R=%lu peak=%lu waveform=%u%%", s_generation,
-                         static_cast<unsigned>(s_record_bytes.load()),
-                         static_cast<unsigned long>(raw_left_peak),
-                         static_cast<unsigned long>(raw_right_peak),
-                         static_cast<unsigned long>(interval_peak),
-                         static_cast<unsigned>(s_record_level.load()));
-                if (raw_left_peak == 0U && raw_right_peak == 0U)
-                    ESP_LOGW(kTag, "I2S input is all zero; check codec ADC mute and microphone input");
-                if (clipped_left != 0U || clipped_right != 0U)
-                    ESP_LOGW(kTag, "ADC clipping: L=%lu R=%lu / %lu frames",
-                             static_cast<unsigned long>(clipped_left),
-                             static_cast<unsigned long>(clipped_right),
-                             static_cast<unsigned long>(raw_frames));
-                next_log_bytes += 192000U;
-                interval_peak = 0U;
-                raw_left_peak = 0U;
-                raw_right_peak = 0U;
-                clipped_left = 0U;
-                clipped_right = 0U;
-                raw_frames = 0U;
-            }
-            if (s_record_bytes == kRecordCacheBytes)
-                break;
         }
-        (void)record_audio_disable_capture();
-        s_checksum = checksum;
-        ESP_LOGI(kTag, "Recorded #%u: bytes=%u checksum=%08lx", s_generation,
-                 static_cast<unsigned>(s_record_bytes.load()), static_cast<unsigned long>(checksum));
-        s_record_paused = false;
-        // Publish completion only after all cache writes and hardware cleanup finish.
-        s_recording.store(false);
+        if (s_record_to_sd)
+            finish_record_file();
+        s_record_duration_ms = static_cast<std::uint32_t>(
+            (static_cast<std::uint64_t>(s_record_bytes) * 1000ULL) / 192000ULL);
+        s_record_to_sd = false;
+        s_recording = false;
+        s_record_task = nullptr;
         vTaskDelete(nullptr);
     }
 
-    void playback_task_entry(void *argument)
+    void playback_task_entry(void *)
     {
-        auto *samples = static_cast<std::int16_t *>(argument);
-        auto *buffer = reinterpret_cast<std::uint8_t *>(samples);
-        const std::size_t total = s_record_bytes.load();
-        const std::size_t frame_count = total / 4U;
-        const float rms = static_cast<float>(std::sqrt(
-            static_cast<double>(std::max(s_cache_energy[0], s_cache_energy[1])) /
-            static_cast<double>(std::max<std::size_t>(1U, frame_count))));
-        // A single handling click must not set the gain for the whole recording.
-        // Keep one gain for both channels and the entire clip to avoid pumping.
-        const float gain = std::clamp(kPlaybackTargetRms / std::max(1.0F, rms), 1.0F, kPlaybackMaxGain);
-        const float noise_floor = recordingNoiseFloor();
-        const float gate_close = noise_floor * 1.25F;
-        const float gate_open = noise_floor * 2.5F;
-        // One envelope for both channels avoids shifting stereo balance. Smooth
-        // transitions preserve consonants and avoid clicks at the noise boundary.
-        float gate = kGateFloor;
-        const float sample_rate = static_cast<float>(s_board->audioConfig().sample_rate_hz);
-        const float gate_attack = 1.0F - std::exp(-1.0F / (0.003F * sample_rate));
-        const float gate_release = 1.0F - std::exp(-1.0F / (0.080F * sample_rate));
+        std::uint8_t buffer[kChunkBytes];
         std::size_t offset = 0U;
-        ESP_LOGI(kTag, "Playing #%u: bytes=%u checksum=%08lx peak=%lu rms=%.1f gain=%.2fx noise=%.1f gate=%.1f/%.1f volume=%.1f dB [recorder-v4]", s_generation,
-                 static_cast<unsigned>(total), static_cast<unsigned long>(s_checksum),
-                 static_cast<unsigned long>(s_cache_peak), static_cast<double>(rms),
-                 static_cast<double>(gain), static_cast<double>(noise_floor),
-                 static_cast<double>(gate_close), static_cast<double>(gate_open),
-                 static_cast<double>(s_board->audioVolumeDb()));
-        while (!s_play_stop && offset < total)
+        if (s_board == nullptr || s_board->setAudioOutputEnabled(true) != ESP_OK)
         {
-            const std::size_t chunk = std::min(total - offset, kChunkBytes);
-            std::memcpy(samples, s_record_cache + offset, chunk);
-            const std::size_t frames = chunk / 4U;
-            std::uint64_t block_energy[2]{};
-            for (std::size_t i = 0; i < frames * 2U; ++i)
+            s_record_playing = false;
+            s_play_task = nullptr;
+            vTaskDelete(nullptr);
+            return;
+        }
+        while (!s_play_stop && s_board != nullptr && s_record_cache != nullptr &&
+               offset < s_record_bytes)
+        {
+            const std::size_t remaining = s_record_bytes - offset;
+            const std::size_t chunk = remaining < kChunkBytes ? remaining : kChunkBytes;
+            std::memcpy(buffer, s_record_cache + offset, chunk);
+            // Preserve the raw cache; correct opposite microphone polarity only on playback.
+            for (std::size_t index = 0U; index + 3U < chunk; index += 4U)
             {
-                const std::int64_t sample = samples[i];
-                block_energy[i % 2U] += static_cast<std::uint64_t>(sample * sample);
-            }
-            const float activity = std::clamp((blockRms(block_energy, frames) - gate_close) /
-                                                  (gate_open - gate_close), 0.0F, 1.0F);
-            const float gate_target = kGateFloor + (1.0F - kGateFloor) * activity * activity;
-            for (std::size_t frame = 0; frame < frames; ++frame)
-            {
-                gate += (gate_target - gate) * (gate_target > gate ? gate_attack : gate_release);
-                const std::size_t position = offset / 4U + frame;
-                const float fade = std::min(1.0F, static_cast<float>(std::min(position, total / 4U - 1U - position)) / 480.0F);
-                for (unsigned channel = 0; channel < 2U; ++channel)
-                {
-                    const std::size_t index = frame * 2U + channel;
-                    samples[index] = static_cast<std::int16_t>(limitPlaybackSample(samples[index] * gain * gate) * fade);
-                }
+                std::int16_t mic1{}, mic2{};
+                std::memcpy(&mic1, buffer + index, sizeof(mic1));
+                std::memcpy(&mic2, buffer + index + sizeof(mic1), sizeof(mic2));
+                const auto mono = static_cast<std::int16_t>(
+                    (static_cast<std::int32_t>(mic2) - mic1) / 2);
+                std::memcpy(buffer + index, &mono, sizeof(mono));
+                std::memcpy(buffer + index + sizeof(mono), &mono, sizeof(mono));
             }
             std::size_t written = 0U;
-            const esp_err_t result = s_board->writeAudio(samples, chunk, written, 100U);
+            if (s_board->writeAudio(buffer, chunk, written, 1000U) != ESP_OK ||
+                written == 0U)
+                break;
             offset += written;
-            if (written != 0U)
-                update_waveform(buffer, written);
-            if (result != ESP_OK && result != ESP_ERR_TIMEOUT)
-            {
-                ESP_LOGE(kTag, "Playback failed: %s", esp_err_to_name(result));
-                break;
-            }
-            if (written == 0U)
-                break;
+            update_waveform(buffer, written);
         }
-        if (s_play_stop || offset < total)
-            (void)s_board->setSpeakerEnabled(false);
-        // Drain the last audio and replace queued DMA data with silence.
-        if (!flush_output())
-            ESP_LOGW(kTag, "Playback TX drain failed");
-        if (s_board->setSpeakerEnabled(false) != ESP_OK)
-            ESP_LOGE(kTag, "Failed to disable playback PA");
-        ESP_LOGI(kTag, "Playback complete [recorder-v4], stack free minimum=%u bytes",
-                 static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)));
-        heap_caps_free(samples);
-        s_record_playing.store(false);
+        if (!s_play_stop && offset == s_record_bytes)
+            (void)s_board->drainAudio();
+        (void)s_board->setSpeakerEnabled(false);
+        s_record_playing = false;
+        s_play_task = nullptr;
         vTaskDelete(nullptr);
     }
 }
@@ -371,84 +424,113 @@ extern "C" bool record_audio_is_paused(void) { return s_record_paused; }
 extern "C" bool record_audio_is_playing(void) { return s_record_playing; }
 extern "C" uint32_t record_audio_duration_ms(void)
 {
-    // 48 kHz, stereo, 16-bit PCM. Count only samples actually retained.
-    return static_cast<uint32_t>(static_cast<uint64_t>(s_record_bytes.load()) * 1000U / 192000U);
+    if (!s_recording)
+        return s_record_duration_ms;
+    if (s_record_started_us <= 0)
+        return 0U;
+    std::int64_t paused_us = s_record_paused_us;
+    if (s_record_paused && s_record_pause_started_us > 0)
+        paused_us += esp_timer_get_time() - s_record_pause_started_us;
+    const std::int64_t elapsed = esp_timer_get_time() - s_record_started_us - paused_us;
+    return elapsed > 0 ? static_cast<uint32_t>(elapsed / 1000LL) : 0U;
 }
 extern "C" size_t record_audio_cache_bytes(void) { return s_record_bytes; }
 extern "C" uint8_t record_audio_level_percent(void) { return s_record_level; }
+extern "C" bool record_audio_is_sd_recording(void) { return s_record_to_sd || s_latest_path[0] != '\0'; }
+extern "C" bool record_audio_has_cached_recording(void)
+{
+    return s_cached_recording && !s_recording && !s_record_playing &&
+           s_record_cache != nullptr &&
+           s_record_bytes != 0U;
+}
+extern "C" uint32_t record_audio_cached_duration_ms(void)
+{
+    if (s_record_duration_ms != 0U)
+        return s_record_duration_ms;
+    return static_cast<std::uint32_t>(
+        (static_cast<std::uint64_t>(s_record_bytes) * 1000ULL) / 192000ULL);
+}
+extern "C" bool record_audio_delete_cached(void)
+{
+    if (record_audio_has_cached_recording())
+    {
+        record_audio_clear_cache();
+        return !record_audio_has_cached_recording();
+    }
+    if (s_latest_path[0] == '\0')
+        return false;
+    if (s_recording || s_record_playing)
+        return false;
+    const bool deleted = std::remove(s_latest_path) == 0;
+    if (deleted)
+        s_latest_path[0] = '\0';
+    return deleted;
+}
 extern "C" void record_audio_get_waveform(uint8_t *levels, size_t count)
 {
     if (levels == nullptr || count == 0U)
         return;
-    const size_t copy_count = count < 64U ? count : 64U;
+    const size_t copy_count = count < kWaveformSize ? count : kWaveformSize;
+    // Keep the newest sample in view when the page uses fewer bars than the history.
+    const size_t start = kWaveformSize - copy_count;
     for (size_t index = 0U; index < copy_count; ++index)
-        levels[index] = s_record_waveform[index];
+        levels[index] = s_record_waveform[start + index];
     for (size_t index = copy_count; index < count; ++index)
         levels[index] = 0U;
 }
 
 extern "C" bool record_audio_start(void)
 {
-    if (s_board == nullptr || s_recording)
-    {
-        ESP_LOGE(kTag, "Cannot start recording: board=%p, recording=%d", s_board, s_recording.load());
+    if (s_board == nullptr || s_recording || s_record_task != nullptr ||
+        s_play_task != nullptr)
         return false;
-    }
     if (s_record_playing)
+        return false;
+    s_latest_path[0] = '\0';
+    capture_record_date(std::time(nullptr));
+    s_record_to_sd = s_board->isSdCardMounted();
+    if (s_record_to_sd && s_record_cache != nullptr)
     {
-        ESP_LOGE(kTag, "Cannot start recording while cached playback is active");
+        heap_caps_free(s_record_cache);
+        s_record_cache = nullptr;
+    }
+    s_cached_recording = !s_record_to_sd;
+    if (!s_record_to_sd)
+    {
+        if (s_record_cache == nullptr)
+            s_record_cache = static_cast<std::uint8_t *>(
+                heap_caps_malloc(kRecordCacheBytes,
+                                 MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (s_record_cache == nullptr)
+            return false;
+    }
+    else if (!open_record_file())
+    {
+        s_record_to_sd = false;
+        s_cached_recording = false;
         return false;
     }
-    // Keep the speaker off while explicitly clearing ADC hardware/software
-    // mute. The BSP separates DAC mute (R40) from ADC mute (R20).
-    const auto check = [](const char *step, esp_err_t result) {
-        if (result != ESP_OK)
-            ESP_LOGE(kTag, "Capture startup failed at %s: %s", step, esp_err_to_name(result));
-        return result == ESP_OK;
-    };
-    if (!check("stop music", s_board->stopMusic()) ||
-        !check("disable output", s_board->setAudioOutputEnabled(false)) ||
-        !check("disable capture", record_audio_disable_capture() ? ESP_OK : ESP_FAIL) ||
-        !check("enable capture", record_audio_enable_capture() ? ESP_OK : ESP_FAIL) ||
-        !check("unmute ADC", s_board->setAudioCaptureMuted(false)) ||
-        // Respect the microphone gain selected by the application.
-        !check("microphone gain", s_board->setMicrophoneGain(s_board->audioConfig().microphone_gain,
-                                 bsp::t_panel_p4_round::AudioMicrophoneChannel::both)))
-    {
-        ESP_LOGE(kTag, "Microphone capture unavailable");
-        return false;
-    }
-    if (s_record_cache == nullptr)
-        s_record_cache = static_cast<std::uint8_t *>(
-            heap_caps_malloc(kRecordCacheBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (s_record_cache == nullptr)
-    {
-        (void)record_audio_disable_capture();
-        ESP_LOGE(kTag, "Unable to allocate 2 MiB recording buffer in PSRAM");
-        return false;
-    }
-    ++s_generation;
-    s_checksum = 0U;
-    s_cache_peak = 0U;
-    s_cache_energy[0] = 0U;
-    s_cache_energy[1] = 0U;
-    std::memset(s_noise_histogram, 0, sizeof(s_noise_histogram));
-    s_noise_blocks = 0U;
     s_record_bytes = 0U;
+    s_record_duration_ms = 0U;
+    s_record_storage_error = false;
     s_record_level = 0U;
-    for (std::size_t index = 0U; index < 64U; ++index)
+    for (std::size_t index = 0U; index < kWaveformSize; ++index)
         s_record_waveform[index] = 0U;
+    s_record_started_us = esp_timer_get_time();
+    s_record_pause_started_us = 0;
+    s_record_paused_us = 0;
     s_record_stop = false;
     s_record_paused = false;
     s_recording = true;
-    if (xTaskCreate(record_task_entry, "record_ui", 8192, nullptr, 8, nullptr) != pdPASS)
+    if (xTaskCreate(record_task_entry, "record_ui", 8192, nullptr, 8, &s_record_task) != pdPASS)
     {
         s_recording = false;
-        (void)record_audio_disable_capture();
-        ESP_LOGE(kTag, "Unable to create microphone capture task");
+        if (s_record_to_sd)
+            finish_record_file();
+        s_record_to_sd = false;
+        s_cached_recording = false;
         return false;
     }
-    ESP_LOGI(kTag, "Microphone capture started #%u", s_generation);
     return true;
 }
 
@@ -458,47 +540,55 @@ extern "C" bool record_audio_pause(bool paused)
         return false;
     if (paused == s_record_paused)
         return true;
+    const std::int64_t now = esp_timer_get_time();
+    if (paused)
+        s_record_pause_started_us = now;
+    else if (s_record_pause_started_us > 0)
+    {
+        s_record_paused_us += now - s_record_pause_started_us;
+        s_record_pause_started_us = 0;
+    }
     s_record_paused = paused;
     return true;
 }
 
-// This example retains PCM in PSRAM only. SD-card writes are disabled.
-extern "C" bool record_audio_save(void) { return false; }
+extern "C" bool record_audio_save(void)
+{
+    if (s_latest_path[0] != '\0')
+        return true;
+    if (s_recording || s_record_bytes == 0U || s_record_cache == nullptr)
+        return false;
+    if (s_board == nullptr || !s_board->isSdCardMounted())
+        return false;
+    char path[sizeof(s_latest_path)]{};
+    FILE *file = create_record_file(path);
+    if (file == nullptr)
+        return false;
+    const bool header_ok = write_wav_header(file, static_cast<std::uint32_t>(s_record_bytes));
+    const bool ok = header_ok &&
+                    std::fwrite(s_record_cache, 1, s_record_bytes, file) == s_record_bytes &&
+                    flush_record_file(file);
+    std::fclose(file);
+    if (!ok)
+    {
+        std::remove(path);
+        return false;
+    }
+    std::snprintf(s_latest_path, sizeof(s_latest_path), "%s", path);
+    return true;
+}
 
 extern "C" bool record_audio_play_cached(void)
 {
-    if (s_board == nullptr || !s_board->isAudioInitialized() ||
-        s_recording || s_record_playing ||
-        s_record_cache == nullptr || s_record_bytes == 0U)
+    if (!s_cached_recording || s_recording || s_record_playing ||
+        s_play_task != nullptr || s_record_cache == nullptr ||
+        s_record_bytes == 0U)
         return false;
-    if (s_board->stopMusic() != ESP_OK || s_board->setAudioOutputEnabled(false) != ESP_OK ||
-        !record_audio_disable_capture() || !flush_output())
-        return false;
-    // Recorded-audio playback uses the same public output volume as music and
-    // the settings panel. Do not temporarily force 0 dB and overwrite the
-    // user's shared volume setting.
-    if (s_board->setAudioMuted(false) != ESP_OK ||
-        s_board->setAudioOutputEnabled(true) != ESP_OK)
-    {
-        (void)s_board->setAudioOutputEnabled(false);
-        return false;
-    }
     s_play_stop = false;
-    auto *samples = static_cast<std::int16_t *>(heap_caps_malloc(kChunkBytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
-    if (samples == nullptr)
-    {
-        (void)s_board->setAudioOutputEnabled(false);
-        return false;
-    }
-    s_record_level = 0U;
-    for (std::size_t index = 0U; index < 64U; ++index)
-        s_record_waveform[index] = 0U;
     s_record_playing = true;
-    if (xTaskCreate(playback_task_entry, "record_play", 12288, samples, 7, nullptr) != pdPASS)
+    if (xTaskCreate(playback_task_entry, "record_play", 8192, nullptr, 7, &s_play_task) != pdPASS)
     {
-        heap_caps_free(samples);
         s_record_playing = false;
-        (void)s_board->setAudioOutputEnabled(false);
         return false;
     }
     return true;
@@ -506,38 +596,57 @@ extern "C" bool record_audio_play_cached(void)
 
 extern "C" bool record_audio_stop_cached_playback(void)
 {
-    if (!s_record_playing)
+    if (!s_record_playing && s_play_task == nullptr)
         return true;
     s_play_stop = true;
     const TickType_t start = xTaskGetTickCount();
-    while (s_record_playing && xTaskGetTickCount() - start < pdMS_TO_TICKS(2000U))
+    while ((s_record_playing || s_play_task != nullptr) &&
+           xTaskGetTickCount() - start < pdMS_TO_TICKS(1000U))
         vTaskDelay(pdMS_TO_TICKS(10U));
-    return !s_record_playing;
+    return !s_record_playing && s_play_task == nullptr;
 }
 
 extern "C" void record_audio_clear_cache(void)
 {
-    if (!record_audio_stop() || !record_audio_stop_cached_playback())
+    const bool recording_stopped = record_audio_stop();
+    const bool playback_stopped = record_audio_stop_cached_playback();
+    // Do not release PSRAM while a worker can still read from it.  The normal
+    // page-leave path completes both tasks well within these bounded waits;
+    // retaining the allocation on an unexpected timeout is safer than a
+    // use-after-free in the audio task.
+    if (!recording_stopped || !playback_stopped)
         return;
     if (s_record_cache != nullptr)
         heap_caps_free(s_record_cache);
     s_record_cache = nullptr;
+    if (s_record_file != nullptr)
+    {
+        std::fclose(s_record_file);
+        s_record_file = nullptr;
+    }
+    s_record_to_sd = false;
+    s_cached_recording = false;
+    s_record_storage_error = false;
     s_record_bytes = 0U;
+    s_record_duration_ms = 0U;
     s_record_level = 0U;
+    s_latest_path[0] = '\0';
     std::memset((void *)s_record_waveform, 0, sizeof(s_record_waveform));
 }
 
 extern "C" bool record_audio_stop(void)
 {
-    if (!s_recording)
+    if (!s_recording && s_record_task == nullptr)
         return true;
-    if (s_record_paused)
+    if (s_recording && s_record_paused)
         (void)record_audio_pause(false);
-    s_record_stop = true;
+    if (s_recording)
+        s_record_stop = true;
     const TickType_t start = xTaskGetTickCount();
-    while (s_recording && xTaskGetTickCount() - start < pdMS_TO_TICKS(2000U))
+    while ((s_recording || s_record_task != nullptr) &&
+           xTaskGetTickCount() - start < pdMS_TO_TICKS(2000U))
         vTaskDelay(pdMS_TO_TICKS(10U));
-    return !s_recording;
+    return !s_recording && s_record_task == nullptr;
 }
 
 extern "C" bool record_audio_latest_path(char *path, size_t size)

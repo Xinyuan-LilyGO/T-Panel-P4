@@ -1,4 +1,5 @@
 #include "lvgl_init.hpp"
+#include "ui/pages/page_common.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -125,9 +126,8 @@ namespace factory::ui
             lv_indev_set_read_cb(
                 context.pointer_input,
                 port.pointer_input.read_callback);
-            // Require a deliberate horizontal swipe before page navigation. This
-            // keeps slider drags and short touch movements inside controls.
-            lv_indev_set_gesture_min_distance(context.pointer_input, 160);
+            lv_indev_add_event_cb(context.pointer_input, page_ui_pointer_pressed,
+                                  LV_EVENT_PRESSED, nullptr);
         }
 
         if (port.create_handler_task)
@@ -185,12 +185,12 @@ namespace factory::ui
         lv_indev_set_mode(context.pointer_input, LV_INDEV_MODE_TIMER);
         lv_indev_reset(context.pointer_input, nullptr);
         lv_indev_enable(context.pointer_input, true);
-        lv_timer_t *read_timer = lv_indev_get_read_timer(context.pointer_input);
-        if (read_timer != nullptr)
-        {
-            lv_timer_resume(read_timer);
-            ESP_LOGI(kTag, "LVGL input read timer resumed (paused=%d)",
-                     lv_timer_get_paused(read_timer) ? 1 : 0);
-        }
+    lv_timer_t *read_timer = lv_indev_get_read_timer(context.pointer_input);
+    if (read_timer != nullptr)
+    {
+        lv_timer_resume(read_timer);
+        ESP_LOGI(kTag, "LVGL input read timer resumed (paused=%d)",
+                 lv_timer_get_paused(read_timer) ? 1 : 0);
+    }
     }
 }
