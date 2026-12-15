@@ -22,6 +22,23 @@ namespace
 
 namespace bsp::T_PANEL_P4_BSP_NAMESPACE
 {
+#if T_PANEL_P4_BSP_IS_ROUND
+    pdl::Status detail::Gt911Transport::writeRead(const std::uint8_t *command, std::size_t command_size,
+                                                 std::uint8_t *data, std::size_t size, std::uint32_t timeout_ms)
+    {
+        const auto status = device_.writeRead(command, command_size, data, size, timeout_ms);
+        if (command && command_size == 2 && command[0] == 0x81 && command[1] == 0x40 && size == 3)
+        {
+            if (pdl::isOk(status))
+                ESP_LOGI(kTag, "GT911 product ID (0x8140): %02X %02X %02X (expected 39 31 31)",
+                         data[0], data[1], data[2]);
+            else
+                ESP_LOGW(kTag, "GT911 product ID read failed: %s", pdl::statusName(status));
+        }
+        return status;
+    }
+#endif
+
     esp_err_t Board::initializeTouch()
     {
         return initializeTouch(TouchConfig{});
@@ -42,10 +59,26 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
         ESP_RETURN_ON_ERROR(initializePower(), kTag, "initialize device power failed");
 
         touch_config_ = config;
+        esp_err_t error = initializeTouchOnce(config);
+#if T_PANEL_P4_BSP_IS_ROUND
+        if (error != ESP_OK && error != ESP_ERR_NOT_SUPPORTED && config.perform_hardware_reset)
+        {
+            ESP_LOGW(kTag, "GT911 initialization at 0x%02X failed (%s), resetting and retrying once in 100 ms",
+                     config.i2c_address, esp_err_to_name(error));
+            vTaskDelay(pdMS_TO_TICKS(100));
+            error = initializeTouchOnce(config);
+        }
+#endif
+        if (error != ESP_OK)
+            ESP_LOGE(kTag, "Touch initialization failed: %s", esp_err_to_name(error));
+        return error;
+    }
 
+    esp_err_t Board::initializeTouchOnce(const TouchConfig &config)
+    {
         if (config.perform_hardware_reset)
         {
-            const esp_err_t reset_error = resetTouchControllerImpl(!T_PANEL_P4_BSP_IS_RECT, false);
+            const esp_err_t reset_error = resetTouchController();
             if (reset_error != ESP_OK)
             {
                 (void)gpio_reset_pin(pins::touchInterrupt);
@@ -83,7 +116,6 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
             touch_.reset();
             touch_transport_.reset();
             (void)deinitializeTouchInterrupt();
-            ESP_LOGE(kTag, "Touch initialization failed: %s", esp_err_to_name(error));
             return error;
         }
 

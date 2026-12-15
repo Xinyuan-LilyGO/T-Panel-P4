@@ -11,6 +11,7 @@
 #include <pdl/drivers/touch/jadard/jadard.hpp>
 #elif T_PANEL_P4_BSP_IS_ROUND
 #include <pdl/drivers/touch/gt911/gt911.hpp>
+#include <pdl/ports/esp_idf/i2c_device.hpp>
 #else
 #include <pdl/drivers/touch/ili9882/ili9882.hpp>
 #endif
@@ -25,6 +26,30 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
 #elif T_PANEL_P4_BSP_IS_ROUND
         using NativeTouch = pdl::touch::Gt911Touch;
         using NativeTouchData = pdl::touch::Gt911TouchData;
+
+        // Observe the driver's own product ID read, including IDs it rejects.
+        class Gt911Transport final : public pdl::I2cDevice
+        {
+        public:
+            Gt911Transport(pdl::esp_idf::I2cBus &bus, std::uint16_t address, std::uint32_t hz)
+                : device_(bus, address, hz) {}
+
+            pdl::Status initialize() override { return device_.initialize(); }
+            pdl::Status deinitialize() override { return device_.deinitialize(); }
+            pdl::Status write(const std::uint8_t *data, std::size_t size, std::uint32_t timeout_ms) override
+            {
+                return device_.write(data, size, timeout_ms);
+            }
+            pdl::Status read(std::uint8_t *data, std::size_t size, std::uint32_t timeout_ms) override
+            {
+                return device_.read(data, size, timeout_ms);
+            }
+            pdl::Status writeRead(const std::uint8_t *command, std::size_t command_size,
+                                  std::uint8_t *data, std::size_t size, std::uint32_t timeout_ms) override;
+
+        private:
+            pdl::esp_idf::I2cDevice device_;
+        };
 #else
         using NativeTouch = pdl::touch::Ili9882Touch;
         using NativeTouchData = pdl::touch::Ili9882TouchData;
@@ -155,9 +180,12 @@ namespace bsp
 
 // 4.4 触摸驱动与 ISR 转发：src/touch.cpp；复位时序见 src/board.cpp
         // ========================================================================
-        [[nodiscard]] esp_err_t resetTouchControllerImpl(bool isIOExpander,
-                                                        bool restore_interrupt_input);
+        [[nodiscard]] esp_err_t initializeTouchOnce(const TouchConfig &config);
+#if T_PANEL_P4_BSP_IS_ROUND
+        std::optional<detail::Gt911Transport> touch_transport_;
+#else
         std::optional<pdl::esp_idf::I2cDevice> touch_transport_;
+#endif
         std::optional<TouchController> touch_;
         TouchConfig touch_config_{};
         static void touchInterruptHandler(void *argument);

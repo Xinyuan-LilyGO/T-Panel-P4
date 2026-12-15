@@ -33,14 +33,14 @@ data displays red and blue correctly.
 releasing XL9555 P0_4 reset. `TouchConfig::i2c_address = 0x14` selects the
 alternate address with INT high. RST stays low for at least 10 ms before
 address selection. After reset release, the BSP waits 10 ms, releases INT
-directly to an input, and waits 50 ms before probing the configured address.
-If the address NACKs, the BSP resets once more to select and probe the other
-address. Bus timeouts and other errors return immediately. Set
-`TouchConfig::try_alternate_i2c_address = false` to require the configured
-address. `touchConfig().i2c_address` reports the address actually in use.
+directly to an input, and waits 50 ms before reading the product ID.
+The BSP logs the three bytes read from register `0x8140` (expected
+`39 31 31`, ASCII `911`) or the I2C read error. On startup failure the BSP
+waits 100 ms, repeats the hardware reset and retries initialization once
+at the same address. Unsupported operations are not retried.
 The default I2C speed is 100 kHz; `TouchConfig::i2c_frequency_hz` is configurable.
-If hardware reset is disabled, detection only probes the addresses without
-driving RST/INT; the caller must have waited for controller startup.
+With hardware reset disabled, the BSP makes a single attempt. The caller
+must allow time for controller startup before calling `initializeTouch()`.
 All boards return `TouchController`
 and use `TouchData`; no chip-specific data type is needed for reading touch.
 `readTouchData()` returns `busy` for no fresh frame, and `ok` with zero contacts

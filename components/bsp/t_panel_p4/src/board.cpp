@@ -773,11 +773,6 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
 
     esp_err_t Board::resetTouchController(bool isIOExpander)
     {
-        return resetTouchControllerImpl(isIOExpander, true);
-    }
-
-    esp_err_t Board::resetTouchControllerImpl(bool isIOExpander, bool restore_interrupt_input)
-    {
         // Configure RST once; subsequent steps only change its output level.
         ESP_RETURN_ON_ERROR(setControlOutput(pins::touchReset, !T_PANEL_P4_BSP_IS_ROUND, isIOExpander),
                             kTag, "configure touch reset failed");
@@ -813,12 +808,9 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
         ESP_RETURN_ON_ERROR(set_reset(true), kTag, "release touch reset failed");
 #if T_PANEL_P4_BSP_IS_ROUND
         vTaskDelay(pdMS_TO_TICKS(10));
-        if (restore_interrupt_input)
-        {
-            ESP_RETURN_ON_ERROR(gpio_set_direction(pins::touchInterrupt, GPIO_MODE_INPUT),
-                                kTag, "release GT911 address-select output failed");
-            vTaskDelay(pdMS_TO_TICKS(50));
-        }
+        ESP_RETURN_ON_ERROR(gpio_set_direction(pins::touchInterrupt, GPIO_MODE_INPUT),
+                            kTag, "release GT911 address-select output failed");
+        vTaskDelay(pdMS_TO_TICKS(50));
 #else
         vTaskDelay(pdMS_TO_TICKS(200));
 #endif
