@@ -1,11 +1,18 @@
 #include <bsp/api/board.hpp>
 
 #include <cstdio>
+#include <cinttypes>
 
 #include <driver/gpio.h>
 #include <esp_check.h>
 #include <esp_log.h>
 #include <esp_sleep.h>
+#if CONFIG_ESP_VBAT_INIT_AUTO
+#include <ctime>
+#include <esp_rtc_time.h>
+#include <esp_system.h>
+#include <esp_vbat.h>
+#endif
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <pdl/drivers/charge/axp517/axp517.hpp>
@@ -23,6 +30,15 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
         constexpr char kTag[] = "t_panel_p4_round";
 #else
         constexpr char kTag[] = "t_panel_p4_rect";
+#endif
+
+#if CONFIG_ESP_VBAT_INIT_AUTO
+        void logRtcTime(const char *phase)
+        {
+            ESP_LOGI(kTag, "RTC %s: counter_us=%llu unix_s=%lld", phase,
+                     static_cast<unsigned long long>(esp_rtc_get_time_us()),
+                     static_cast<long long>(std::time(nullptr)));
+        }
 #endif
 
         esp_err_t logOperationError(esp_err_t error, const char *operation)
@@ -197,7 +213,11 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
             if (config.wakeup_gpio != GPIO_NUM_NC)
             {
                 if (!esp_sleep_is_valid_wakeup_gpio(config.wakeup_gpio))
+                {
+                    ESP_LOGE(kTag, "GPIO%d is not valid for deep-sleep wakeup",
+                             static_cast<int>(config.wakeup_gpio));
                     return ESP_ERR_INVALID_ARG;
+                }
 
                 ESP_RETURN_ON_ERROR(gpio_set_direction(config.wakeup_gpio, GPIO_MODE_INPUT), kTag,
                                     "configure deep-sleep wakeup GPIO failed");
@@ -217,8 +237,15 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
                 }
 
                 const int active_level = config.wakeup_on_high ? 1 : 0;
-                if (gpio_get_level(config.wakeup_gpio) == active_level)
+                const int current_level = gpio_get_level(config.wakeup_gpio);
+                ESP_LOGI(kTag, "Deep-sleep wake GPIO%d level=%d active=%d",
+                         static_cast<int>(config.wakeup_gpio), current_level, active_level);
+                if (current_level == active_level)
+                {
+                    ESP_LOGE(kTag, "GPIO%d is already at the wakeup level",
+                             static_cast<int>(config.wakeup_gpio));
                     return ESP_ERR_INVALID_STATE;
+                }
 
                 ESP_RETURN_ON_ERROR(
                     esp_sleep_enable_ext1_wakeup_io(std::uint64_t{1} << config.wakeup_gpio,
@@ -440,6 +467,12 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
 
     esp_err_t Board::initialize(const AudioConfig &audio_config)
     {
+#if CONFIG_ESP_VBAT_INIT_AUTO
+        logRtcTime("boot");
+        ESP_LOGI(kTag, "RTC reset=%d wake=%d ext1=0x%llx",
+                 static_cast<int>(esp_reset_reason()), static_cast<int>(esp_sleep_get_wakeup_cause()),
+                 static_cast<unsigned long long>(esp_sleep_get_ext1_wakeup_status()));
+#endif
         initialization_result_count_ = 0;
         esp_err_t first_error = ESP_OK;
         const auto record_result = [&](const char *name, esp_err_t error) {
@@ -517,6 +550,69 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
     {
         ESP_RETURN_ON_FALSE(isPowerInitialized(), ESP_ERR_INVALID_STATE, kTag, "ship mode requires initialized power controller");
         ESP_RETURN_ON_FALSE(timeout_ms != 0U, ESP_ERR_INVALID_ARG, kTag, "ship-mode timeout must be nonzero");
+        // Ship mode is only useful for a battery-only shutdown. If VBUS is
+        // present, AXP517 can keep VSYS and the P4 rail alive after BATFET is
+        // opened, so reject that case before changing any state.
+        pdl::charge::Axp517PowerStatus power{};
+        ESP_RETURN_ON_ERROR(detail::toEspError(axp517_->readPowerStatus(power, timeout_ms)),
+                            kTag, "read AXP517 supply before ship mode failed");
+        ESP_RETURN_ON_FALSE(power.battery_present && !power.vbus_present, ESP_ERR_INVALID_STATE,
+                            kTag, "ship mode requires battery power only");
+
+        // Stop GPIO delivery and its task before touching the remaining I2C
+        // devices. This prevents a pending AXP517 IRQ from racing teardown.
+        ESP_RETURN_ON_ERROR(setPowerInterruptEnabled(false), kTag,
+                            "disable AXP517 interrupts before ship mode failed");
+        stopPowerEventTask();
+        ESP_RETURN_ON_ERROR(detail::toEspError(axp517_->clearInterrupts(timeout_ms)), kTag,
+                            "clear AXP517 interrupts before ship mode failed");
+
+        // Release display, storage, audio and other board peripherals while
+        // the P4 rail is still available. The power controller itself must
+        // remain initialized until the final Ship Mode write below.
+        ESP_RETURN_ON_ERROR(deinitialize(), kTag, "deinitialize board before ship mode failed");
+
+        // Disable blocks that can continue switching or periodically sampling
+        // while the PMIC is waiting for the final BATFET cutoff command.
+        ESP_RETURN_ON_ERROR(detail::toEspError(axp517_->setChargeLedEnabled(false, timeout_ms)),
+                            kTag, "disable AXP517 charge LED before ship mode failed");
+        ESP_RETURN_ON_ERROR(detail::toEspError(axp517_->setBoostEnabled(false, timeout_ms)),
+                            kTag, "disable AXP517 boost before ship mode failed");
+        ESP_RETURN_ON_ERROR(detail::toEspError(axp517_->setAdcChannels(0U, timeout_ms)),
+                            kTag, "disable AXP517 ADC before ship mode failed");
+        // AXP517 specifies its lowest battery-only quiescent current with the
+        // fuel gauge in low-frequency power-saving mode (REG19H[6] = 1).
+        // Keep the gauge block enabled so the PMIC enters that specified mode
+        // when the system is powered off.
+        ESP_RETURN_ON_ERROR(detail::toEspError(axp517_->setFuelGaugeLowFrequency(true, timeout_ms)),
+                            kTag, "enable AXP517 low-frequency fuel gauge before ship mode failed");
+        ESP_RETURN_ON_ERROR(detail::toEspError(axp517_->setFuelGaugeEnabled(true, timeout_ms)),
+                            kTag, "enable AXP517 fuel gauge before ship mode failed");
+        ESP_RETURN_ON_ERROR(detail::toEspError(axp517_->setBatteryDetectionEnabled(false, timeout_ms)),
+                            kTag, "disable AXP517 battery detection before ship mode failed");
+        ESP_RETURN_ON_ERROR(detail::toEspError(axp517_->setBc12DetectionEnabled(false, timeout_ms)),
+                            kTag, "disable AXP517 BC1.2 detection before ship mode failed");
+        ESP_RETURN_ON_ERROR(detail::toEspError(axp517_->setTypeCDetectionEnabled(false, timeout_ms)),
+                            kTag, "disable AXP517 Type-C detection before ship mode failed");
+        ESP_RETURN_ON_ERROR(detail::toEspError(axp517_->setChargerEnabled(false, timeout_ms)),
+                            kTag, "disable AXP517 charger before ship mode failed");
+        ESP_RETURN_ON_ERROR(detail::toEspError(axp517_->setChargeTerminationEnabled(false, timeout_ms)),
+                            kTag, "disable AXP517 charge termination before ship mode failed");
+        ESP_RETURN_ON_ERROR(detail::toEspError(axp517_->setTrickleCurrentMa(0U, timeout_ms)),
+                            kTag, "disable AXP517 trickle charge before ship mode failed");
+        ESP_RETURN_ON_ERROR(detail::toEspError(axp517_->setPrechargeCurrentMa(0U, timeout_ms)),
+                            kTag, "disable AXP517 precharge before ship mode failed");
+        ESP_RETURN_ON_ERROR(detail::toEspError(axp517_->setTerminationCurrentMa(0U, timeout_ms)),
+                            kTag, "disable AXP517 termination current before ship mode failed");
+        ESP_RETURN_ON_ERROR(detail::toEspError(axp517_->configureDischarge(false, false, false, 3U, timeout_ms)),
+                            kTag, "disable AXP517 discharge paths before ship mode failed");
+        ESP_RETURN_ON_ERROR(detail::toEspError(axp517_->setRbfetForceEnabled(false, timeout_ms)),
+                            kTag, "release AXP517 RBFET before ship mode failed");
+
+        // Do not disable BUCK here. It is the P4 supply and must remain alive
+        // so the following I2C transaction can reach AXP517. The Ship Mode
+        // command cuts BATFET and consequently removes power from the BUCK/P4
+        // rail. No operation may follow this final write.
         ESP_LOGI(kTag, "Entering AXP517 ship mode");
         ESP_RETURN_ON_ERROR(detail::toEspError(axp517_->enterShipMode(timeout_ms)), kTag, "AXP517 enter ship mode failed");
         return ESP_OK;
@@ -601,6 +697,7 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
     {
         ESP_RETURN_ON_FALSE(isPowerInitialized(), ESP_ERR_INVALID_STATE, kTag,
                             "deep sleep requires initialized power controller");
+
         ESP_RETURN_ON_ERROR(configureDeepSleepWakeup(config), kTag, "configure deep-sleep wakeup failed");
         if (config.wakeup_gpio == GPIO_NUM_NC && config.timer_wakeup_us == 0U)
             ESP_LOGW(kTag, "Deep sleep has no wakeup source; reset or power cycle is required");
@@ -631,6 +728,9 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
                  static_cast<int>(config.wakeup_gpio), config.wakeup_on_high ? "high" : "low",
                  static_cast<unsigned long long>(config.timer_wakeup_us));
         vTaskDelay(pdMS_TO_TICKS(20));
+#if CONFIG_ESP_VBAT_INIT_AUTO
+        logRtcTime("before deep sleep");
+#endif
         esp_deep_sleep_start();
     }
 

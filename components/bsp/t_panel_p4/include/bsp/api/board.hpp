@@ -138,7 +138,7 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
         std::uint16_t input_voltage_limit_mv{4700};
         std::uint16_t minimum_system_voltage_mv{3500};
         std::uint16_t charge_voltage_mv{4200};
-        std::uint16_t charge_current_ma{512};
+        std::uint16_t charge_current_ma{800};
         std::uint16_t precharge_current_ma{128};
         std::uint16_t trickle_current_ma{64};
         std::uint16_t termination_current_ma{128};
@@ -690,8 +690,10 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
 
         // Board power-down and sleep control: src/board.cpp
         // ========================================================================
-        // Ship mode cuts the AXP517 battery BATFET and may remove power before
-        // this function returns. External VBUS can keep the system powered.
+        // Requires battery-only power. The board peripherals are released,
+        // AXP517 low-power blocks are disabled, and the final Ship Mode write
+        // opens BATFET. AXP517 BUCK remains enabled until that write because
+        // it supplies the P4 that performs the final I2C transaction.
         // Returns the first error and logs the operation that failed.
         [[nodiscard]] esp_err_t enterShipMode(std::uint32_t timeout_ms = 100);
         // Suspends the active display/touch resources as required by the board,

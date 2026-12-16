@@ -101,7 +101,7 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
         if (error == ESP_OK)
             error = pdlError(axp517_->setPrechargeCurrentMa(config.precharge_current_ma), "configure AXP517 precharge current");
         if (error == ESP_OK)
-            error = pdlError(axp517_->setTrickleCurrentMa(config.trickle_current_ma), "configure AXP517 trickle current");
+            error = pdlError(axp517_->setTrickleCurrentMa(config.trickle_current_ma), "configure AXP517 trickle current");  //导致船运模式多900ua电流
         if (error == ESP_OK)
             error = pdlError(axp517_->setTerminationCurrentMa(config.termination_current_ma), "configure AXP517 termination current");
         if (error == ESP_OK)

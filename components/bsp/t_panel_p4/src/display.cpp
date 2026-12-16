@@ -16,6 +16,11 @@
 #if T_PANEL_P4_BSP_IS_STANDARD
 #include <pdl/drivers/display/jd9365/jd9365.hpp>
 #elif T_PANEL_P4_BSP_IS_ROUND
+#include <cstring>
+#include <esp_intr_alloc.h>
+#include <esp_lcd_panel_interface.h>
+#include <esp_private/dw_gdma.h>
+#include <hal/dw_gdma_ll.h>
 #include <pdl/drivers/display/jd9365da/jd9365da.hpp>
 #else
 #include <pdl/drivers/display/ili9882/ili9882.hpp>
@@ -72,6 +77,74 @@ namespace
         if (first_error == ESP_OK && candidate != ESP_OK)
             first_error = candidate;
     }
+
+#if T_PANEL_P4_BSP_IS_ROUND
+    // JD9365DA returns the original DPI panel. IDF 5.5.3 has no public stop
+    // API, so mirror esp_lcd_dpi_panel_t only through the bridge interrupt.
+    struct DpiPanelPrefix
+    {
+        esp_lcd_panel_t base;
+        esp_lcd_dsi_bus_handle_t bus;
+        std::uint8_t virtual_channel, cur_fb_index, num_fbs;
+        std::uint8_t *fbs[3];
+        std::uint32_t h_pixels, v_pixels;
+        std::size_t fb_size, bits_per_pixel;
+        lcd_color_format_t in_color_format, out_color_format;
+        dw_gdma_channel_handle_t dma_chan;
+        intr_handle_t brg_intr;
+    };
+
+    enum class DpiDmaAction { verifyIdle, stop };
+
+    esp_err_t prepareRoundDpiDma(esp_lcd_panel_handle_t panel, esp_lcd_dsi_bus_handle_t bus,
+                                 void *first_buffer, DpiDmaAction action)
+    {
+        using RoundBoard = bsp::T_PANEL_P4_BSP_NAMESPACE::Board;
+        DpiPanelPrefix dpi;
+        std::memcpy(&dpi, panel, sizeof(dpi));
+        ESP_RETURN_ON_FALSE(dpi.bus == bus && (!first_buffer || dpi.fbs[0] == first_buffer) &&
+                                dpi.h_pixels == RoundBoard::displayWidth && dpi.v_pixels == RoundBoard::displayHeight &&
+                                dpi.dma_chan && dpi.brg_intr,
+                            ESP_ERR_INVALID_STATE, kTag, "Unexpected JD9365DA DPI panel layout");
+        int id = -1;
+        ESP_RETURN_ON_ERROR(dw_gdma_channel_get_id(dpi.dma_chan, &id), kTag, "Get DPI DMA channel failed");
+        ESP_RETURN_ON_FALSE(id >= 0 && id < DW_GDMA_LL_CHANNELS_PER_GROUP,
+                            ESP_ERR_INVALID_STATE, kTag, "Invalid DPI DMA channel %d", id);
+        auto *dma = DW_GDMA_LL_GET_HW(0);
+        const auto mask = std::uint32_t{1} << id;
+        const auto chen = dma->chen0.val;
+        const bool stop = action == DpiDmaAction::stop;
+        ESP_LOGI(kTag, "DPI DMA channel %d before %s, CHEN=0x%08x", id, stop ? "stop" : "init",
+                 static_cast<unsigned>(chen));
+        if (!stop)
+        {
+            ESP_RETURN_ON_FALSE((chen & mask) == 0, ESP_ERR_INVALID_STATE, kTag,
+                                "DPI DMA channel %d still enabled, refusing LLP write", id);
+            return ESP_OK;
+        }
+
+        // The IDF frame-done ISR re-arms this channel even when LVGL is paused.
+        dw_gdma_event_callbacks_t callbacks{};
+        ESP_RETURN_ON_ERROR(dw_gdma_channel_register_event_callbacks(dpi.dma_chan, &callbacks, panel),
+                            kTag, "Detach DPI DMA callbacks failed");
+        ESP_RETURN_ON_ERROR(esp_intr_disable(dpi.brg_intr), kTag, "Disable DPI bridge interrupt failed");
+        ESP_RETURN_ON_ERROR(dw_gdma_channel_suspend_ctrl(dpi.dma_chan, true), kTag, "Suspend DPI DMA failed");
+        ESP_RETURN_ON_ERROR(dw_gdma_channel_enable_ctrl(dpi.dma_chan, false), kTag, "Disable DPI DMA failed");
+
+        // Leave the bridge clocked until outstanding writes drain. CSI may
+        // keep other channels active and prevent a controller-wide reset.
+        const auto deadline = esp_timer_get_time() + 100'000;
+        while ((dma->chen0.val & mask) != 0)
+        {
+            ESP_RETURN_ON_FALSE(esp_timer_get_time() < deadline, ESP_ERR_TIMEOUT, kTag,
+                                "DPI DMA channel %d stop timed out, CHEN=0x%08x, retaining panel",
+                                id, static_cast<unsigned>(dma->chen0.val));
+            vTaskDelay(1);
+        }
+        ESP_LOGI(kTag, "DPI DMA channel %d stopped, CHEN=0x%08x", id, static_cast<unsigned>(dma->chen0.val));
+        return ESP_OK;
+    }
+#endif
 }
 
 namespace bsp::T_PANEL_P4_BSP_NAMESPACE
@@ -392,6 +465,10 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
         frame_buffer_count_ = config.frame_buffer_count;
 
         error = releaseDisplayReset();
+#if T_PANEL_P4_BSP_IS_ROUND
+        if (error == ESP_OK)
+            error = prepareRoundDpiDma(panel_, dsi_bus_, frame_buffers_[0], DpiDmaAction::verifyIdle);
+#endif
         if (error == ESP_OK)
             error = esp_lcd_panel_init(panel_);
         if (error == ESP_OK)
@@ -433,7 +510,12 @@ namespace bsp::T_PANEL_P4_BSP_NAMESPACE
                                                display_initialized_;
         if (panel_ != nullptr)
         {
-            const esp_err_t panel_error = esp_lcd_panel_del(panel_);
+            esp_err_t panel_error = ESP_OK;
+#if T_PANEL_P4_BSP_IS_ROUND
+            panel_error = prepareRoundDpiDma(panel_, dsi_bus_, frame_buffers_[0], DpiDmaAction::stop);
+#endif
+            if (panel_error == ESP_OK)
+                panel_error = esp_lcd_panel_del(panel_);
             preserveFirstError(panel_error, first_error);
             // A failed DMA stop leaves a live panel. Its bus and buffers must
             // stay allocated so a failed sleep attempt cannot reuse them.
